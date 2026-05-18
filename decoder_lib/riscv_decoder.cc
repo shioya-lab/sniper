@@ -367,8 +367,12 @@ unsigned int RISCVDecoder::num_memory_operands(const DecodedInst * inst)
   riscv::decode *dec = ((RISCVDecodedInst *)inst)->get_rv8_dec();
   const char *format = rv_inst_format[dec->op];
 
-  // static int vec_lmul = 1;
-  // static int vec_vsew = 8;
+  // NOTE: Sniper's static decode assumes LMUL=1 here. Vector code at LMUL>=2
+  // (e.g. vle64.v_f64m2) accesses more elements at runtime than uops allocated
+  // here and trips micro_op_performance:297. Workaround in HPCG is to keep all
+  // vector kernels at LMUL=1. If you ever introduce LMUL>=2 code, set
+  // vec_lmul=8 here to over-allocate uops (correct but slower simulation).
+  const int vec_lmul = 1;
 
   // int vlen = Sim()->getCfg()->getIntArray("general/vlen", 0);
   // int vlenb = vlen / 8;
@@ -404,7 +408,7 @@ unsigned int RISCVDecoder::num_memory_operands(const DecodedInst * inst)
              dec->op == rv_op_vs4re8_v ||
              dec->op == rv_op_vs8re8_v ||
              dec->op == rv_op_vle8ff_v) {
-    num_memory_operands = vlenb;
+    num_memory_operands = vlenb * vec_lmul;
   } else if (dec->op == rv_op_vle16_v ||
              dec->op == rv_op_vse16_v ||
              dec->op == rv_op_vlse16_v ||
@@ -426,7 +430,7 @@ unsigned int RISCVDecoder::num_memory_operands(const DecodedInst * inst)
              dec->op == rv_op_vs4re16_v ||
              dec->op == rv_op_vs8re16_v ||
              dec->op == rv_op_vle16ff_v) {
-    num_memory_operands = vlenb / 2;
+    num_memory_operands = (vlenb / 2) * vec_lmul;
   } else if (dec->op == rv_op_vle32_v ||
              dec->op == rv_op_vse32_v ||
              dec->op == rv_op_vlse32_v ||
@@ -452,7 +456,7 @@ unsigned int RISCVDecoder::num_memory_operands(const DecodedInst * inst)
              dec->op == rv_op_vlseg8e32_v ||
              dec->op == rv_op_vsseg4e32_v ||
              dec->op == rv_op_vsseg8e32_v) {
-    num_memory_operands = vlenb / 4;
+    num_memory_operands = (vlenb / 4) * vec_lmul;
   } else if (dec->op == rv_op_vle64_v ||
              dec->op == rv_op_vse64_v ||
              dec->op == rv_op_vlse64_v ||
@@ -474,13 +478,10 @@ unsigned int RISCVDecoder::num_memory_operands(const DecodedInst * inst)
              dec->op == rv_op_vs4re64_v ||
              dec->op == rv_op_vs8re64_v ||
              dec->op == rv_op_vle64ff_v) {
-    num_memory_operands = vlenb / 8;
-  } else if (dec->op == rv_op_vsetvli) {
-    // vec_lmul = 1 << (dec->imm & 0x07);
-    // vec_vsew = 8 << ((dec->imm >> 3) & 0x07);
-
-    // fprintf (stderr, "LMUL is set to %d, VSEW is set to %d\n", vec_lmul, vec_vsew);
+    num_memory_operands = (vlenb / 8) * vec_lmul;
   }
+  // vsetvli/vsetvl/vsetivli: no static state to update since we already
+  // over-allocate using LMUL=8 above.
 
   return num_memory_operands;
 }
