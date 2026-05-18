@@ -1087,7 +1087,14 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
             //    entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());
          }
          if (!m_vec_store_inorder && uop.getMicroOp()->isVecStore() && uop.isFirst()) {
-            vec_store_queue += m_vlen/64;
+            // BUGFIX: dispatch should DECREMENT the available-slot count, not
+            // increment it (the vec_load_queue equivalent at line 1100 uses
+            // --vec_load_queue, and the checkFrontendStall test treats a small
+            // value as "full"). With outstanding_vec_stores=0 (UINT64_MAX),
+            // the original "+=" wrapped around to 15 after the first vec store
+            // and tripped the threshold permanently, hanging the simulator
+            // mid-WAXPBY at the vse64.v issue.  Use -= to match load semantics.
+            vec_store_queue -= m_vlen/64;
          }
          if (!uop.getMicroOp()->isVector() && uop.getMicroOp()->isLoad()) {
             --scalar_load_queue;
@@ -2488,7 +2495,12 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
          //          entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());
       }
       if (!m_vec_store_inorder && entry->uop->getMicroOp()->isVecStore() && entry->uop->isLast()) {
-         vec_store_queue += m_vlen / 16;
+         // BUGFIX: commit should release the slots consumed by dispatch.
+         // Symmetric counterpart of the -= at line 1106. Original code used
+         // "+= m_vlen/16" (=64) and "+= m_vlen/64" (=16) at dispatch which
+         // never net-decremented and eventually wrapped UINT64_MAX -> 15,
+         // tripping checkFrontendStall (line 1383, vec_store_queue < 16).
+         vec_store_queue += m_vlen/64;
       }
 
       releaseRegister (entry);
