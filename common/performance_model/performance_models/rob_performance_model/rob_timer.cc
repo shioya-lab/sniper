@@ -2335,9 +2335,16 @@ SubsecondTime RobTimer::doIssue()
          // -- i.e. a speculatively-issued load would have caused a
          // memory-disambiguation flush in a real OoO core that does not
          // pre-know addresses (which Sniper's SIFT trace does).
+         // [DISAMBIG-HAZARD] Only count when *both* sides have actually been
+         // populated. regReadyMax stays Zero for loads with no register
+         // dependency, in which case "memReadyMax - regReadyMax" would be the
+         // absolute clock time, not a meaningful gap. Requiring both > Zero
+         // restricts the metric to loads that had register deps AND memory
+         // deps where the memory side was strictly later -- i.e. the case we
+         // actually want.
          if (uop->getMicroOp()->isLoad() &&
              entry->memReadyMax > entry->regReadyMax &&
-             entry->memReadyMax > SubsecondTime::Zero())
+             entry->regReadyMax > SubsecondTime::Zero())
          {
             m_mem_disambig_hazard_count++;
             SubsecondTime gain = entry->memReadyMax - entry->regReadyMax;
