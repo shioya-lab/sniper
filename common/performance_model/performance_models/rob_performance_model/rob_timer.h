@@ -63,6 +63,16 @@ private:
          SubsecondTime dispatched;
          SubsecondTime ready;    // Once all dependencies are resolved, cycle number that this uop becomes ready for issue
          SubsecondTime readyMax; // While some but not all dependencies are resolved, keep the time of the latest known resolving dependency
+         // [DISAMBIG-HAZARD] split readyMax so loads can later compare "ready
+         // time from register deps" vs "ready time from memory deps". When the
+         // memory side is the strictly later one, the load would have caused
+         // a memory-disambiguation flush had we let it speculate.
+         SubsecondTime regReadyMax;
+         SubsecondTime memReadyMax;
+         // PC + addr of the *latest* (memReadyMax-producing) store dep so the
+         // hazard CSV can pair load-PC with the actual conflicting store-PC.
+         uint64_t lastMemDepStorePc;
+         uint64_t lastMemDepAddr;
          SubsecondTime addressReady;
          SubsecondTime addressReadyMax;
          SubsecondTime issued;
@@ -184,6 +194,24 @@ private:
    SubsecondTime m_loads_latency;
    uint64_t m_stores_count;
    SubsecondTime m_stores_latency;
+
+   // [DISAMBIG-HAZARD] counts loads whose memory dep was strictly the last
+   // dep to resolve. Such loads would have been flushed in a real OoO core
+   // that speculates load issue without knowing the conflicting store addr.
+   uint64_t m_mem_disambig_hazard_count;
+   uint64_t m_mem_disambig_hazard_vec_count;
+   SubsecondTime m_mem_disambig_hazard_cycles_gain;
+
+   // [DISAMBIG-HAZARD] (load_pc, store_pc) -> { count, total cycles gained,
+   // sample conflicting addr, is_vec load? }. Dumped to mem_disambig_hazard.csv
+   // at simulation end.
+   struct DisambigHazardEntry {
+      uint64_t count;
+      SubsecondTime cycles_gain;
+      uint64_t sample_addr;
+      bool is_vector;
+   };
+   std::map<std::pair<uint64_t, uint64_t>, DisambigHazardEntry> m_disambig_hazard_map;
 
    uint64_t m_VtoS_RdRequests;
    uint64_t m_VtoS_WrRequests;

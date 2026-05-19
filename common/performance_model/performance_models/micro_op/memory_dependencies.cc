@@ -245,6 +245,8 @@ void MemoryDependencies::RegisterBloomFilter (DynamicMicroOp &microOp, uint64_t 
          //          physicalAddress, memorySize, producers.at(i).address, producers.at(i).size,
          //          store_hash0, store_hash1, store_hash2);
          microOp.addDependency(producers.at(i).seqnr);
+         // [DISAMBIG-HAZARD] mark as memory dep
+         microOp.addMemoryDependency(producers.at(i).seqnr);
 
          m_num_vldq_conflict ++;
          uint64_t found_st_idx;
@@ -252,7 +254,7 @@ void MemoryDependencies::RegisterBloomFilter (DynamicMicroOp &microOp, uint64_t 
          if (producerSequenceNumber == INVALID_SEQNR) /* producer not found */
          {
             // fprintf (stderr, " False positive found: PC=%08lx %s: 0x%08lx, %lx\n", microOp.getMicroOp()->getInstruction()->getAddress(),
-            //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(), 
+            //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(),
             //          physicalAddress, memorySize);
             m_num_vldq_conflict_false_positive ++;
             append_bloom_false_positive_log("BF1", microOp, physicalAddress, memorySize,
@@ -324,6 +326,8 @@ void MemoryDependencies::RegisterBloomFilter2 (DynamicMicroOp &microOp, uint64_t
          //          physicalAddress, memorySize, producers.at(i).address, producers.at(i).size,
          //          store_hash0, store_hash1, store_hash2);
          microOp.addDependency(producers.at(i).seqnr);
+         // [DISAMBIG-HAZARD] mark as memory dep
+         microOp.addMemoryDependency(producers.at(i).seqnr);
 
          m_num_vldq_conflict ++;
          uint64_t found_st_idx;
@@ -331,7 +335,7 @@ void MemoryDependencies::RegisterBloomFilter2 (DynamicMicroOp &microOp, uint64_t
          if (producerSequenceNumber == INVALID_SEQNR) /* producer not found */
          {
             // fprintf (stderr, " False positive found: PC=%08lx %s: 0x%08lx, %lx\n", microOp.getMicroOp()->getInstruction()->getAddress(),
-            //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(), 
+            //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(),
             //          physicalAddress, memorySize);
             m_num_vldq_conflict_false_positive ++;
             append_bloom_false_positive_log("BF2", microOp, physicalAddress, memorySize,
@@ -379,6 +383,8 @@ void MemoryDependencies::RegisterBloomFilter3 (DynamicMicroOp &microOp, uint64_t
           (bloom_filter_list.find(store_hash1) != bloom_filter_list.end()) && 
           (bloom_filter_list.find(store_hash2) != bloom_filter_list.end())) {
          microOp.addDependency(producers.at(i).seqnr);
+         // [DISAMBIG-HAZARD] mark as memory dep
+         microOp.addMemoryDependency(producers.at(i).seqnr);
 
          m_num_vldq_conflict ++;
          uint64_t found_st_idx;
@@ -432,6 +438,9 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
             //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(), 
             //          physicalAddress, memorySize, producers.at(found_st_idx).address, producers.at(found_st_idx).size);
             microOp.addDependency(producerSequenceNumber);
+            // [DISAMBIG-HAZARD] also tag this as a memory dep so RobTimer
+            // can detect "load gated only by mem dep" (would-flush) cases.
+            microOp.addMemoryDependency(producerSequenceNumber);
          }
       }
 

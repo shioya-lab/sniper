@@ -22,6 +22,7 @@
 #include <iomanip>
 #include <cstdint>
 #include <cstdio>
+#include <set>
 
 #define LPIQ_SIZE  (1024) * 8
 #define MAX_CACHE_MISS_TABLE_SIZE 8
@@ -250,6 +251,13 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "stores-count", &m_stores_count);
    registerStatsMetric("rob_timer", core->getId(), "stores-latency", &m_stores_latency);
 
+   m_mem_disambig_hazard_count = 0;
+   m_mem_disambig_hazard_vec_count = 0;
+   m_mem_disambig_hazard_cycles_gain = SubsecondTime::Zero();
+   registerStatsMetric("rob_timer", core->getId(), "mem-disambig-hazard-count", &m_mem_disambig_hazard_count);
+   registerStatsMetric("rob_timer", core->getId(), "mem-disambig-hazard-vec-count", &m_mem_disambig_hazard_vec_count);
+   registerStatsMetric("rob_timer", core->getId(), "mem-disambig-hazard-cycles-gain", &m_mem_disambig_hazard_cycles_gain);
+
    m_totalProducerInsDistance = 0;
    m_totalConsumers = 0;
    m_producerInsDistance.resize(windowSize, 0);
@@ -409,6 +417,26 @@ RobTimer::~RobTimer()
    if (m_mem_access_fp) {
       std::fclose(m_mem_access_fp);
       m_mem_access_fp = NULL;
+   }
+
+   // [DISAMBIG-HAZARD] dump per-(load_pc, store_pc) hazard counts to CSV.
+   if (!m_disambig_hazard_map.empty()) {
+      FILE *fp = std::fopen("mem_disambig_hazard.csv", "w");
+      if (fp) {
+         std::fprintf(fp, "load_pc,store_pc,count,cycles_gain_fs,is_vector,sample_addr\n");
+         std::vector<std::pair<std::pair<uint64_t,uint64_t>, DisambigHazardEntry>> v(
+            m_disambig_hazard_map.begin(), m_disambig_hazard_map.end());
+         std::sort(v.begin(), v.end(),
+                   [](const auto &a, const auto &b){ return a.second.count > b.second.count; });
+         for (auto &kv : v) {
+            std::fprintf(fp, "0x%lx,0x%lx,%lu,%lu,%d,0x%lx\n",
+                         kv.first.first, kv.first.second,
+                         kv.second.count, kv.second.cycles_gain.getFS(),
+                         kv.second.is_vector ? 1 : 0,
+                         kv.second.sample_addr);
+         }
+         std::fclose(fp);
+      }
    }
 
    // W-FIFOを使用した命令の頻度順でソートして出力する
@@ -585,6 +613,10 @@ void RobTimer::RobEntry::init(DynamicMicroOp *_uop, UInt64 sequenceNumber)
 {
    ready = SubsecondTime::MaxTime();
    readyMax = SubsecondTime::Zero();
+   regReadyMax = SubsecondTime::Zero();
+   memReadyMax = SubsecondTime::Zero();
+   lastMemDepStorePc = 0;
+   lastMemDepAddr = 0;
    addressReady = SubsecondTime::MaxTime();
    addressReadyMax = SubsecondTime::Zero();
    issued = SubsecondTime::MaxTime();
@@ -771,15 +803,30 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
       uint64_t minProducerDistance = UINT64_MAX;
       m_totalConsumers += 1 ;
       uint64_t deps_to_remove[128], num_dtr = 0;
+      // [DISAMBIG-HAZARD] build a quick lookup set of memory-dep seqnrs so we
+      // can split readyMax updates between register and memory dependencies.
+      std::set<uint64_t> mem_dep_set;
+      for (uint32_t mi = 0; mi < entry->uop->getNumMemoryDependencies(); ++mi)
+         mem_dep_set.insert(entry->uop->getMemoryDependency(mi));
       for(unsigned int i = 0; i < entry->uop->getDependenciesLength(); ++i)
       {
          RobEntry *prodEntry = this->findEntryBySequenceNumber(entry->uop->getDependency(i));
          minProducerDistance = std::min( minProducerDistance,  entry->uop->getSequenceNumber() - prodEntry->uop->getSequenceNumber() );
+         const bool is_mem_dep = mem_dep_set.count(entry->uop->getDependency(i)) > 0;
          if (prodEntry->done != SubsecondTime::MaxTime())
          {
             // If producer is already done (but hasn't reached writeback stage), remove it from our dependency list
             deps_to_remove[num_dtr++] = entry->uop->getDependency(i);
             entry->readyMax = std::max(entry->readyMax, prodEntry->done);
+            if (is_mem_dep) {
+               if (prodEntry->done > entry->memReadyMax) {
+                  entry->memReadyMax = prodEntry->done;
+                  entry->lastMemDepStorePc = prodEntry->uop->getMicroOp()->getInstruction()->getAddress();
+                  entry->lastMemDepAddr = prodEntry->uop->getAddress().address;
+               }
+            } else {
+               entry->regReadyMax = std::max(entry->regReadyMax, prodEntry->done);
+            }
             LOG_ASSERT_ERROR(num_dtr < 128, "dependency list exceeds 128");
          }
          else
@@ -1906,13 +1953,36 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
 
       // Remove uop from dependency list and update readyMax
 
+      // [DISAMBIG-HAZARD] determine whether this producer is a memory dep
+      // of depEntry. We check the resolving uop's seqnr against depEntry's
+      // separately-tracked memory-dep list.
+      bool is_mem_dep_resolution = false;
+      for (uint32_t mi = 0; mi < depEntry->uop->getNumMemoryDependencies(); ++mi) {
+         if (depEntry->uop->getMemoryDependency(mi) == uop.getSequenceNumber()) {
+            is_mem_dep_resolution = true;
+            break;
+         }
+      }
+
+      SubsecondTime contribReady;
       if (entry->uop->getSequenceNumber() + 1 == depEntry->uop->getSequenceNumber() &&
           entry->uop->getMicroOp()->getInstruction()->getAddress() == depEntry->uop->getMicroOp()->getInstruction()->getAddress()) {
          // ベクトル命令において、分解された命令間の順番依存では、latencyの情報を使用して解放するのではなく、
          // 即時解放しなければならない
-         depEntry->readyMax = std::max(depEntry->readyMax, SubsecondTime::Zero());
+         contribReady = SubsecondTime::Zero();
+         depEntry->readyMax = std::max(depEntry->readyMax, contribReady);
       } else {
-         depEntry->readyMax = std::max(depEntry->readyMax, cycle_depend.getElapsedTime());
+         contribReady = cycle_depend.getElapsedTime();
+         depEntry->readyMax = std::max(depEntry->readyMax, contribReady);
+      }
+      if (is_mem_dep_resolution) {
+         if (contribReady > depEntry->memReadyMax) {
+            depEntry->memReadyMax = contribReady;
+            depEntry->lastMemDepStorePc = entry->uop->getMicroOp()->getInstruction()->getAddress();
+            depEntry->lastMemDepAddr = entry->uop->getAddress().address;
+         }
+      } else {
+         depEntry->regReadyMax = std::max(depEntry->regReadyMax, contribReady);
       }
       depEntry->uop->removeDependency(uop.getSequenceNumber());
 
@@ -2258,6 +2328,36 @@ SubsecondTime RobTimer::doIssue()
       {
          num_issued++;
          issueInstruction(i, next_event);
+
+         // [DISAMBIG-HAZARD] At issue time of a load, compare when memory
+         // deps resolved vs when register deps resolved. If the memory side
+         // was strictly later, the load was held back solely by memory deps
+         // -- i.e. a speculatively-issued load would have caused a
+         // memory-disambiguation flush in a real OoO core that does not
+         // pre-know addresses (which Sniper's SIFT trace does).
+         if (uop->getMicroOp()->isLoad() &&
+             entry->memReadyMax > entry->regReadyMax &&
+             entry->memReadyMax > SubsecondTime::Zero())
+         {
+            m_mem_disambig_hazard_count++;
+            SubsecondTime gain = entry->memReadyMax - entry->regReadyMax;
+            m_mem_disambig_hazard_cycles_gain += gain;
+            const bool is_vec = uop->getMicroOp()->isVector();
+            if (is_vec)
+               m_mem_disambig_hazard_vec_count++;
+
+            const uint64_t load_pc  = uop->getMicroOp()->getInstruction()->getAddress();
+            const uint64_t store_pc = entry->lastMemDepStorePc;
+            const uint64_t addr     = entry->lastMemDepAddr;
+            auto &slot = m_disambig_hazard_map[{load_pc, store_pc}];
+            if (slot.count == 0) {
+               slot.sample_addr = addr;
+               slot.is_vector   = is_vec;
+               slot.cycles_gain = SubsecondTime::Zero();
+            }
+            slot.count++;
+            slot.cycles_gain += gain;
+         }
 
          // Calculate memory-level parallelism (MLP) for long-latency loads (but ignore overlapped misses)
          if (uop->getMicroOp()->isLoad() && uop->isLongLatencyLoad() && uop->getDCacheHitWhere() != HitWhere::L1_OWN)

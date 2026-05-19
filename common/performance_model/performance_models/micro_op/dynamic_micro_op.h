@@ -9,6 +9,8 @@
 #include "hit_where.h"
 #include "allocator.h"
 
+#include <vector>
+
 class CoreModel;
 
 class DynamicMicroOp
@@ -108,6 +110,12 @@ class DynamicMicroOp
       UInt64 memMaxLatency;
 
       bool m_register_allocated;
+
+      // [DISAMBIG-HAZARD] memory dependencies on older stores at matching
+      // addresses. Stored separately from `dependencies[]` so RobTimer can
+      // distinguish a load that was waiting only on a memory dep (i.e. would
+      // have caused a memory-disambiguation flush if speculatively issued).
+      std::vector<uint64_t> m_mem_dep_seqnrs;
    public:
 
       DynamicMicroOp(const MicroOp *uop, const CoreModel *core_model, ComponentPeriod period);
@@ -140,6 +148,15 @@ class DynamicMicroOp
       uint64_t getDependency(uint32_t index) const;
       void addDependency(uint64_t sequenceNumber);
       void removeDependency(uint64_t sequenceNumber);
+
+      // [DISAMBIG-HAZARD] memory dependencies on older stores at matching
+      // addresses. Tracked separately from the unified `dependencies` list so
+      // RobTimer can distinguish "register dep was the bottleneck" from
+      // "memory dep was the bottleneck" -- the latter corresponds to a load
+      // that would have been flushed if speculatively issued in real HW.
+      void addMemoryDependency(uint64_t sequenceNumber) { m_mem_dep_seqnrs.push_back(sequenceNumber); }
+      uint32_t getNumMemoryDependencies() const { return m_mem_dep_seqnrs.size(); }
+      uint64_t getMemoryDependency(uint32_t index) const { return m_mem_dep_seqnrs.at(index); }
 
       uint32_t getInitialDependenciesLength() const { return this->initial_intraInstructionDependencies + this->initial_dependenciesLength; }
       uint64_t getInitialDependency(uint32_t index) const;
