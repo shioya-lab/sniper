@@ -373,10 +373,38 @@ private:
       }
    }
 
+   // この vec load が「in-order に発行される」と判定済みかどうか。
+   // VLDQ は基本的に「OoO に発行された vec load が、未完了の若い store と
+   // address overlap していないかを後追いで検証するため」のキュー。
+   // 発行が in-order に強制される load では disambig 対象が原理的に
+   // 存在しないので、VLDQ slot を割く意味が無い。
+   // 判定は doIssue (line 2089 付近) の dyn_vector_inorder と同条件:
+   //   - 全 vec が in-order (vector_inorder)
+   //   - vec mem が in-order (lsu_inorder)
+   //   - reserve policy 系 + 予約レジスタグループ所属 (RFLOW 等で頻出)
+   inline bool is_dyn_inorder_vecload (DynamicMicroOp *uop) {
+      if (!uop->getMicroOp()->isVecLoad()) return false;
+      if (vector_inorder) return true;
+      if (lsu_inorder)    return true;
+      if ((m_vec_reserve_policy == vec_reserve_policy_t::VecReserveParOOO ||
+           m_vec_reserve_policy == vec_reserve_policy_t::VecReserveNWindow ||
+           m_vec_reserve_policy == vec_reserve_policy_t::VecReserveFlow   ||
+           m_vec_reserve_policy == vec_reserve_policy_t::VecReserveStatic) &&
+          uop->isUseReserveRegisterGroup()) {
+         return true;
+      }
+      return false;
+   }
+
    inline bool is_vldq_assign (DynamicMicroOp *uop) {
       if (!uop->getMicroOp()->isVecLoad()) {
          return false;
-      } else if (m_cfg_bloom_filter) {
+      }
+      // [VLDQ-INORDER-SKIP] in-order と判定された vec load は VLDQ を取らない。
+      if (is_dyn_inorder_vecload(uop)) {
+         return false;
+      }
+      if (m_cfg_bloom_filter) {
          // Bloom Filter
          return uop->isFirst();
       } else {
@@ -387,7 +415,12 @@ private:
    inline bool is_vldq_release (DynamicMicroOp *uop) {
       if (!uop->getMicroOp()->isVecLoad()) {
          return false;
-      } else if (m_cfg_bloom_filter) {
+      }
+      // assign で取らなかった load は release もしない (対称性)。
+      if (is_dyn_inorder_vecload(uop)) {
+         return false;
+      }
+      if (m_cfg_bloom_filter) {
          // Bloom Filter
          return uop->isLast();
       } else {
