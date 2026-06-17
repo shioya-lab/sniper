@@ -74,3 +74,22 @@ frontend/pin-frontend/sift/*.h
 frontend/pin-frontend/sift/*.cc
 sift/recorder/sift/*.h
 sift/recorder/sift/*.cc
+/frontend/pin-frontend/sift/CuivweeH
+
+# gtags index
+/GTAGS
+/GPATH
+/GRTAGS
+
+# build output dir
+/lib/
+
+# experiment run / debug outputs
+/.sift_done
+/branch_mispredicts.csv
+/branch_predictor_per_ip.csv
+/branch_predictor_debug.txt
+
+# local source backups (rob_timer policy variants, qemu-plugin header)
+*.bak
+*.bak-*
