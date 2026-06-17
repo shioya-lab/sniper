@@ -38,9 +38,19 @@ static void pluginVcpuTbTrans(qemu_plugin_id_t id,
 
    for (size_t index = 0; index < n; index++) {
       struct qemu_plugin_insn* insn = qemu_plugin_tb_get_insn(plugin_tb, index);
-      const void* insn_data = qemu_plugin_insn_data(insn);
       size_t insn_size = qemu_plugin_insn_size(insn);
       uint64_t insn_vaddr = qemu_plugin_insn_vaddr(insn);
+#if defined(QEMU_PLUGIN_VERSION) && QEMU_PLUGIN_VERSION >= 3
+      /* v3+: qemu_plugin_insn_data() copies into a caller buffer instead of
+         returning a pointer. RISC-V instructions are at most 4 bytes; use an
+         oversized stack buffer and clamp the copy length defensively. */
+      uint8_t insn_buf[16];
+      size_t copy_len = insn_size < sizeof(insn_buf) ? insn_size : sizeof(insn_buf);
+      qemu_plugin_insn_data(insn, insn_buf, copy_len);
+      const void* insn_data = insn_buf;
+#else
+      const void* insn_data = qemu_plugin_insn_data(insn);
+#endif
       void* decoded = decode(tb, index, insn_data, insn_size, insn_vaddr);
 
       qemu_plugin_register_vcpu_insn_exec_cb(insn, sendInstruction,
