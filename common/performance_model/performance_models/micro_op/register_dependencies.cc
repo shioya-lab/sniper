@@ -143,7 +143,12 @@ void RegisterDependencies::clear()
       producers[i] = INVALID_SEQNR;
       producerLength[i] = 0;
       ooo_dependency[i] = false;
+      consumed[i] = false;
+      stat_set_epoch[i] = 0;
    }
+   m_flag_activity = false;
+   m_idle_age = 0;
+   m_stat_epoch = 0;
 }
 
 void RegisterDependencies::setOooDependency(dl::Decoder::decoder_reg reg)
@@ -153,6 +158,9 @@ void RegisterDependencies::setOooDependency(dl::Decoder::decoder_reg reg)
    
    uint32_t mappedRegister = Sim()->getDecoder()->map_register(reg);
    ooo_dependency[mappedRegister] = true;
+   consumed[mappedRegister] = false;  // 新規set時は未消費
+   m_flag_activity = true;            // idle全クリア用: flag状態が動いた
+   stat_set_epoch[mappedRegister] = m_stat_epoch;  // 計装: 生存期間算出用
 }
 
 bool RegisterDependencies::hasOooDependency(dl::Decoder::decoder_reg reg)
@@ -183,4 +191,71 @@ void RegisterDependencies::clearAllOooDependency()
          ooo_dependency[i] = false;
       }
    }
+}
+
+// consume-based clear プロトタイプ (2026-06-17)
+// consumerがflag付きレジスタを読んだら消費ビットを立てる（即クリアはしない＝多重consumer対応）
+void RegisterDependencies::markOooConsumed(dl::Decoder::decoder_reg reg)
+{
+   if (reg == dl::Decoder::DL_REG_INVALID)
+      return;
+
+   uint32_t mappedRegister = Sim()->getDecoder()->map_register(reg);
+   if (ooo_dependency[mappedRegister]) {
+      if (!consumed[mappedRegister]) stat_consume_marks++;  // 計装: false→true の回数
+      consumed[mappedRegister] = true;
+      m_flag_activity = true;  // idle全クリア用: flagが消費された
+   }
+}
+
+// 分岐到達時:
+//  (1) 消費済みのベクトルレジスタの ooo_dependency をまとめてクリア（未消費=producer→consumer
+//      途中の flag は保持して分岐を跨がせる）。HWでは ooo_dependency &= ~consumed の1サイクル。
+//  (2) idle全クリア安全網: 前回分岐以降に flag の set/consume が無ければ idle_age を進め、
+//      idle_threshold 超で「その領域を抜けた」とみなし全クリア（消費されず死んだ flag/脱出残骸を回収）。
+//      activity があれば idle_age を 0 にリセット。HWはカウンタ1本+比較器1個。
+void RegisterDependencies::commitOooClearOnBranch(uint32_t idle_threshold)
+{
+   // (1) 消費済みクリア（＋計装: 生存フラグ数・生存期間・解放本数）
+   uint32_t live = 0, freed_partial = 0;
+   for(uint32_t i = 0; i < Sim()->getDecoder()->last_reg(); i++)
+   {
+      dl::Decoder::decoder_reg reg = static_cast<dl::Decoder::decoder_reg>(i);
+      if (!Sim()->getDecoder()->is_reg_vector(reg))
+         continue;
+      if (!ooo_dependency[i])
+         continue;
+      live++;
+      if (consumed[i]) {
+         uint64_t lt = m_stat_epoch - stat_set_epoch[i];  // 生存期間(分岐数)
+         stat_life_sum += lt; if (lt > stat_life_max) stat_life_max = lt; stat_life_count++;
+         ooo_dependency[i] = false;
+         consumed[i] = false;
+         freed_partial++;
+      }
+   }
+   stat_live_sum += live; if (live > stat_live_max) stat_live_max = live;
+   if (freed_partial) { stat_branch_pclear++; stat_clear_events++; stat_regs_freed += freed_partial; }
+
+   // (2) idle全クリア安全網（＋計装）
+   if (m_flag_activity) {
+      m_idle_age = 0;
+   } else if (++m_idle_age >= idle_threshold) {
+      uint32_t freed_idle = 0;
+      for(uint32_t i = 0; i < Sim()->getDecoder()->last_reg(); i++) {
+         dl::Decoder::decoder_reg reg = static_cast<dl::Decoder::decoder_reg>(i);
+         if (Sim()->getDecoder()->is_reg_vector(reg) && ooo_dependency[i]) {
+            uint64_t lt = m_stat_epoch - stat_set_epoch[i];
+            stat_life_sum += lt; if (lt > stat_life_max) stat_life_max = lt; stat_life_count++;
+            ooo_dependency[i] = false;
+            consumed[i] = false;
+            freed_idle++;
+         }
+      }
+      if (freed_idle) { stat_idle_clear++; stat_clear_events++; stat_regs_freed += freed_idle; }
+      m_idle_age = 0;
+   }
+   m_flag_activity = false;
+   stat_branches++;
+   m_stat_epoch++;
 }

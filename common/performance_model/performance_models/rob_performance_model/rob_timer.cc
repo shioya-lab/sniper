@@ -354,6 +354,19 @@ RobTimer::RobTimer(
 
    registerStatsMetric("rob_timer", core->getId(), "num_vecload", &m_num_vecload);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_l1d_hit", &m_num_vecload_hit);
+   registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve", &m_num_vecload_reserve);
+   // consume-based clear 内部統計 (2026-06-17)
+   registerStatsMetric("rob_timer", core->getId(), "regflow_consume_marks", &registerDependencies->stat_consume_marks);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_branch_pclear", &registerDependencies->stat_branch_pclear);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_idle_clear",    &registerDependencies->stat_idle_clear);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_regs_freed",    &registerDependencies->stat_regs_freed);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_clear_events",  &registerDependencies->stat_clear_events);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_branches",      &registerDependencies->stat_branches);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_live_sum",      &registerDependencies->stat_live_sum);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_live_max",      &registerDependencies->stat_live_max);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_life_sum",      &registerDependencies->stat_life_sum);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_life_max",      &registerDependencies->stat_life_max);
+   registerStatsMetric("rob_timer", core->getId(), "regflow_life_count",    &registerDependencies->stat_life_count);
 
    registerStatsMetric ("rob_timer", core->getId(), "preload_count", &m_preload_count);
    m_preload_count = 0;
@@ -1749,7 +1762,7 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
             };
          } else {
             // Last uop
-            UpdateVecLoadHit (uop.getCacheLastHitAnd());
+            UpdateVecLoadHit (uop.getCacheLastHitAnd(), uop.isReserveInst());
          }
       }
 

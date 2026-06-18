@@ -79,47 +79,21 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
 {
   if (entry->uop->getMicroOp()->isBranch()) {
     if (entry->uop->isLast()) {
-      // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Branch executed %08lx: Clear all ooo_dependency flags for vector registers\n",
-      //         now.getCycleCount(), entry->uop->getMicroOp()->getInstruction()->getAddress());
-
-      // Forward branch tracking (same as NWindow)
-      UInt64 entry_pc = entry->uop->getMicroOp()->getInstruction()->getAddress();
-      m_pending_branch_check = true;
-      m_pending_branch_pc = entry_pc;
-      // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Branch detected %08lx, waiting for next instruction\n",
-      //         now.getCycleCount(), entry_pc);
-
-      bool is_backward_branch =
-          (m_backward_branch_table.find(entry_pc) != m_backward_branch_table.end());
-      if (is_backward_branch) {
-        registerDependencies->clearAllOooDependency();
-        // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Forward branch executed %08lx\n",
-        //         now.getCycleCount(), entry_pc);
-      } else {
-        // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Branch %08lx not confirmed as forward branch yet\n",
-        //         now.getCycleCount(), entry_pc);
-      }
+      // consume-based clear プロトタイプ (2026-06-17):
+      //   旧実装は「若いPC backedge で clearAllOooDependency() 全消去」だったため、
+      //   bfs(TDStep) のように gather→consumer が backedge を跨ぐと、立てた ooo_dependency が
+      //   consumer に読まれる前に消えて不発になった。
+      //   新実装は全消去をやめ、前回分岐以降に consumer に「消費された」ベクトルレジスタの
+      //   ooo_dependency だけをこの分岐でまとめてクリアする（未消費=producer→consumer 途中の
+      //   flag は分岐を跨いで保持）。分岐方向(若い/古い)には依存しないため前方分岐の追跡/検出は不要。
+      //   set/consume が idle_threshold 分岐ぶん途絶えたら領域脱出とみなし全クリアで残骸回収。
+      registerDependencies->commitOooClearOnBranch(4 /* idle_threshold: flag非活動が続いたら全クリアする分岐数 */);
 
       for (auto &trigger_entry : m_regflow_ino_trigger_table) {
         trigger_entry.hit_history = false;
       }
     }
     return;
-  }
-
-  // Forward branch detection on next instruction (same as NWindow)
-  if (entry->uop->isFirst() && m_pending_branch_check) {
-    UInt64 branch_pc = m_pending_branch_pc;
-    UInt64 entry_pc = entry->uop->getMicroOp()->getInstruction()->getAddress();
-    if (entry_pc < branch_pc) {
-      m_backward_branch_table.insert(branch_pc);
-      // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Confirmed forward branch %08lx -> %08lx\n",
-      //         now.getCycleCount(), branch_pc, entry_pc);
-    } else {
-      // RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Confirmed backward branch %08lx -> %08lx\n",
-      //         now.getCycleCount(), branch_pc, entry_pc);
-    }
-    m_pending_branch_check = false;
   }
 
   // キャッシュミス検出時にPCをテーブルに追加（dispatch付近）
@@ -197,7 +171,6 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
       if (Sim()->getDecoder()->is_reg_vector(source_reg) &&
           registerDependencies->hasOooDependency(source_reg)) {
         has_ooo_dependency = true;
-        break;
       }
     }
 
@@ -239,50 +212,47 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     }
     return;
   } else if (it != m_regflow_ino_trigger_table.end() && it->ignore) {
-    // デバッグ: 無視フラグが立っている場合
-    RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) is in table but ignored (ignore flag is set)\n",
+    // ignore された(抑制された)trigger は trigger 扱いしない。
+    // ★return せず下のデータフロー再計算へ fall-through する。
+    //   こうしないと ignore 命令(例: index ロード vle)が dest フラグを再計算できず、
+    //   前の trigger が残した flag が使い回しレジスタ(v11)に残留し、後続(vsll)を誤って in-order 化する。
+    RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) is in table but ignored (fall-through to dataflow recompute)\n",
             now.getCycleCount(), pc, entry->uop->getSequenceNumber());
-    return;
   }
 
-  // インオーダ/アウトオブオーダ判定
-  // ソースレジスタ（ベクトルレジスタのみ）のooo_dependencyフラグをチェック
-  bool should_inorder = false;
+  // データフロー伝搬 (2026-06-18): ここに来るのは非trigger命令。dest.flag をソースから再計算する。
+  //   ・src に flag 付きあり  → in-order(Reserve) かつ dest に flag を伝搬(set)
+  //   ・src に flag 付きなし  → 独立な再定義＝値ライフタイム終了 → dest の flag をクリア
+  //   ・dest 無し命令(store/分岐/scalar reduction 等)は触らない＝他レジスタの flag は不変
+  //   多uop は isLast の dest でのみ再計算(中間uopでは触らない＝旧スコアボードの罠回避)。
+  bool any_src_flagged = false;
   UInt64 pc_check = entry->uop->getMicroOp()->getInstruction()->getAddress();
   for (uint32_t i = 0; i < entry->uop->getMicroOp()->getSourceRegistersLength(); i++) {
     dl::Decoder::decoder_reg source_reg = entry->uop->getMicroOp()->getSourceRegister(i);
     if (Sim()->getDecoder()->is_reg_vector(source_reg) && registerDependencies->hasOooDependency(source_reg)) {
-      should_inorder = true;
-      RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) depends on v%u with ooo_dependency flag, forcing in-order execution\n",
-              now.getCycleCount(), pc_check, entry->uop->getSequenceNumber(), source_reg - 64);
-      RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow:    ooo_dependency: ", now.getCycleCount());
-      for (int j = 64; j < 96; j++) {
-        RESERVE_DEBUG_PRINTF("v%02u: %d ", j - 64, registerDependencies->hasOooDependency(j));
-        if ((j - 64) % 8 == 7) {
-          RESERVE_DEBUG_PRINTF("\n                                         ");
-        }
-      }
-      RESERVE_DEBUG_PRINTF("\n");
-      // デスティネーションレジスタ（ベクトルレジスタのみ）にフラグを設定
-      for (uint32_t i = 0; i < entry->uop->getMicroOp()->getDestinationRegistersLength(); i++) {
-        dl::Decoder::decoder_reg dest_reg = entry->uop->getMicroOp()->getDestinationRegister(i);
-        if (Sim()->getDecoder()->is_reg_vector(dest_reg)) {
-          registerDependencies->setOooDependency(dest_reg);
-        }
-      }
+      any_src_flagged = true;
       break;
     }
   }
 
-  if (should_inorder) {
-    entry->uop->setReserveInst();  // インオーダ実行を強制
-    if (entry->uop->isLast()) {
-          RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) set to Reserve (in-order execution)\n",
-                  now.getCycleCount(), pc_check, entry->uop->getSequenceNumber());
+  if (any_src_flagged) {
+    entry->uop->setReserveInst();  // in-order 実行を強制
+  }
+
+  if (entry->uop->isLast()) {
+    for (uint32_t i = 0; i < entry->uop->getMicroOp()->getDestinationRegistersLength(); i++) {
+      dl::Decoder::decoder_reg dest_reg = entry->uop->getMicroOp()->getDestinationRegister(i);
+      if (Sim()->getDecoder()->is_reg_vector(dest_reg)) {
+        if (any_src_flagged)
+          registerDependencies->setOooDependency(dest_reg);    // 伝搬(set)
+        else
+          registerDependencies->clearOooDependency(dest_reg);  // 独立再定義 → クリア
+      }
     }
-  // } else {
-  //   RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) is OoO (out-of-order execution)\n",
-  //           now.getCycleCount(), pc_check, entry->uop->getSequenceNumber());
+    if (any_src_flagged) {
+      RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) set to Reserve (in-order execution)\n",
+              now.getCycleCount(), pc_check, entry->uop->getSequenceNumber());
+    }
   }
 }
 

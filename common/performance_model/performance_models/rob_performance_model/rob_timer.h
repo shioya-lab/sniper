@@ -465,9 +465,11 @@ private:
 
    size_t m_num_vecload = 0;
    size_t m_num_vecload_hit = 0;
-   inline void UpdateVecLoadHit (bool is_cache_hit) {
+   size_t m_num_vecload_reserve = 0;  // 計装(2026-06-17): in-order(Reserve)に倒されたベクトルロード数。Normal=num_vecload-reserve
+   inline void UpdateVecLoadHit (bool is_cache_hit, bool is_reserve) {
       m_num_vecload++;
       m_num_vecload_hit = m_num_vecload_hit + is_cache_hit;
+      m_num_vecload_reserve += is_reserve;
    }
 
    // 統計情報 : プリロードがどれくらい発行されたか
