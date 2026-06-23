@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstdlib>
 #include <stdint.h>
 #include <stdint.h>
 #include <functional>
@@ -7,6 +8,23 @@
 #include "dynamic_micro_op.h"
 #include "stats.h"
 
+// ---- メモリアクセス・トレース (ヒートマップ / load-store 衝突可視化用) ----
+// 環境変数 MEMTRACE_CSV にパスを指定した時のみ出力。通常 run には無影響。
+// 1 行 = 1 メモリ uop: type(L/S),seqnr,pc,pa,size,vec,conflict,store_pa
+static FILE *memtrace_get() {
+   static FILE *fp = nullptr;
+   static bool inited = false;
+   if (!inited) {
+      inited = true;
+      const char *p = getenv("MEMTRACE_CSV");
+      if (p && *p) {
+         fp = std::fopen(p, "w");
+         if (fp) std::fprintf(fp, "type,seqnr,pc,pa,size,vec,conflict,store_pa\n");
+      }
+   }
+   return fp;
+}
+
 MemoryDependencies::MemoryDependencies()
     : m_gather_scatter_merge(Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/gather_scatter_merge", 0)),
       m_cfg_vldq_merge (Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/vldq_merge", 0)),
@@ -14,6 +32,8 @@ MemoryDependencies::MemoryDependencies()
       m_cfg_bloom_filter(Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/bloom_filter", 0)),
       m_cfg_bloom_filter_len (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_length")),
       m_cfg_bloom_filter_addr_lsb (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_addr_lsb")),
+      m_cfg_bloom_filter_num_hashes (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_num_hashes")),
+      m_cfg_bloom_filter_hash (Sim()->getCfg()->getString("perf_model/core/rob_timer/bloom_filter_hash")),
       m_l1d_block_size(Sim()->getCfg()->getInt("perf_model/l1_dcache/cache_block_size")),
       m_vlen(Sim()->getCfg()->getInt("general/vlen")),
       producers(Sim()->getCfg()->getInt("perf_model/core/interval_timer/window_size")) // Maximum size should be one ROB worth of instructions
@@ -403,6 +423,174 @@ void MemoryDependencies::RegisterBloomFilter3 (DynamicMicroOp &microOp, uint64_t
    }
 }
 
+// ===========================================================================
+// entropy-fold Bloom hash (bloom_hash_entropy.v と等価)
+//   1) 階層折りたたみ: 物理アドレス64bit -> 30bit 中間表現。
+//      上位ほど情報量が少ない(エントロピー測定)ので強く畳む:
+//        [15:0] -> 16bit そのまま / [31:16] -> 8bit / [47:32] -> 4bit / [63:48] -> 2bit
+//      各折りたたみは stride インターリーブ XOR (例 2bit: a[62]^a[60]^.., a[63]^a[61]^..)
+//   2) XOR-fold: 30bit を k 個の N(=bloom_filter_length) bit へ。STEP_i で割当を変える。
+//      乗算ゼロ・XOR と配線のみ。k = bloom_filter_num_hashes。
+// ===========================================================================
+// ===========================================================================
+// tabulation hashing : VLDQ Bloom Filter 用ハッシュ (採用版, 2026-06-22)
+//   h_i(x) = T[i][0][byte0] ^ T[i][1][byte1] ^ ... ^ T[i][7][byte7]
+//   T = 固定シードで初期化した乱数表 (HW では ROM)。k=6まで, 各16bit幅 (N<=12対応)。
+//
+// なぜ tabulation か (詳細: vector_benches/_memviz/_BLOOM_XORFOLD_INCIDENT.md):
+//   - 旧 XOR-fold(線形) は HPCG の等差アドレス(x[col] 8B連続gather)の規則性を壊せず、
+//     h(a)^h(b)=h(a^b) で k 個のハッシュが核を共有して従属 → k を増やしても FP が下がらず
+//     実機で FP 爆発(N9で23%)。
+//   - tabulation は各バイトを独立な乱数表で引く非線形ハッシュ。等差を破壊し k も独立
+//     (3-independent 保証) → 実機 HPCG で FP 8.2%(旧MT)→3.2%。乗算ゼロ(表引き+XOR)。
+//   - prefold(階層折りたたみ)は不要: tabulation がバイト単位で撹拌するため biased アドレスを直接使う。
+// ===========================================================================
+namespace tabulation_hash {
+  static const unsigned KMAX = 6;
+  static uint16_t TAB[KMAX][8][256];
+  static bool TAB_ready = false;
+  static inline void init_tab() {
+     if (TAB_ready) return;
+     uint64_t s = 0x9E3779B97F4A7C15ULL;   // 固定シード(決定的)
+     for (unsigned i=0;i<KMAX;++i) for (unsigned j=0;j<8;++j) for (unsigned b=0;b<256;++b) {
+        // splitmix64 で乱数生成
+        s += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = s;
+        z = (z ^ (z>>30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z>>27)) * 0x94D049BB133111EBULL;
+        z =  z ^ (z>>31);
+        TAB[i][j][b] = (uint16_t)(z & 0xFFFF);
+     }
+     TAB_ready = true;
+  }
+  // biased アドレス x を tabulation で N bit hash (i番目)。
+  static inline uint64_t hash_i(uint64_t x, unsigned i, unsigned N) {
+     init_tab();
+     if (i >= KMAX) i = KMAX-1;
+     uint64_t h = 0;
+     for (unsigned j=0;j<8;++j) h ^= TAB[i][j][(x>>(8*j)) & 0xFF];
+     return h & ((1ULL << N) - 1);
+  }
+}
+
+// ===========================================================================
+// rotate -> XOR-fold Bloom hash (tabulation の零乗算・零テーブル代替, 2026-06-23)
+//   1) prefold: 物理アドレス(粒度シフト済) 64bit -> 30bit 階層折りたたみ
+//        [15:0]->16bit / [31:16]->8bit / [47:32]->4bit / [63:48]->2bit
+//   2) 各ハッシュ i: 30bit を ROT[i] だけ回転してから XOR-fold で N bit へ。
+//   線形ハッシュ(h(a)^h(b)=h(a^b))だが、回転で等差アドレスの核(kernel)をずらすため
+//   k を増やすと衝突連鎖が緩和される。占有均一性は tabulation とほぼ同等(CV~0.07,distinct)。
+//   本実験の狙い: 線形ゆえの「1ヒット→全ヒット」連鎖が FP に残るかを実機で検証する。
+// ===========================================================================
+namespace rotate_xorfold {
+  static const unsigned W = 30;                          // prefold 後のビット幅
+  static const unsigned ROT[6] = {0, 7, 13, 19, 23, 29}; // ハッシュ i ごとの回転量
+  static inline uint64_t fold_seg(uint64_t x, unsigned inb, unsigned segs) {
+     unsigned ow = inb / segs; uint64_t o = 0;
+     for (unsigned j = 0; j < ow; ++j) {
+        uint64_t b = 0;
+        for (unsigned s = 0; s < segs; ++s) b ^= (x >> (j + s*ow)) & 1;
+        o |= b << j;
+     }
+     return o;
+  }
+  // 粒度シフト済みアドレスを 64bit -> 30bit に階層折りたたみ
+  static inline uint64_t prefold(uint64_t a) {
+     return (a & 0xFFFF)
+          | (fold_seg((a >> 16) & 0xFFFF, 16, 2) << 16)
+          | (fold_seg((a >> 32) & 0xFFFF, 16, 4) << 24)
+          | (fold_seg((a >> 48) & 0xFFFF, 16, 8) << 28);
+  }
+  static inline uint64_t rot30(uint64_t c, unsigned r) {
+     if (r == 0) return c & ((1ULL << W) - 1);
+     return ((c << r) | (c >> (W - r))) & ((1ULL << W) - 1);
+  }
+  // 30bit comp を rotate->XOR-fold で N bit hash (i番目)
+  static inline uint64_t hash_i(uint64_t comp, unsigned i, unsigned N) {
+     uint64_t cc = rot30(comp, ROT[i % 6]);
+     uint64_t h = 0;
+     for (unsigned b = 0; b < W; ++b)
+        if ((cc >> b) & 1) h ^= 1ULL << (b % N);
+     return h & ((1ULL << N) - 1);
+  }
+}
+
+// rotate->XOR-fold Bloom Filter 版 (tabulation と同 I/F, hash だけ差し替え)。
+void MemoryDependencies::RegisterBloomFilterRotateXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
+{
+   const unsigned N = (unsigned) m_cfg_bloom_filter_len;
+   const unsigned K = (unsigned) m_cfg_bloom_filter_num_hashes;   // <=6
+   const uint64_t comp = rotate_xorfold::prefold(physicalAddress >> m_cfg_bloom_filter_addr_lsb);
+
+   if (microOp.getMicroOp()->isFirst())
+      bloom_filter_list.clear();
+
+   for (unsigned i = 0; i < K; ++i)
+      bloom_filter_list.insert(rotate_xorfold::hash_i(comp, i, N));
+
+   m_num_vldq_conflict_check++;
+
+   for (int idx = producers.size() - 1; idx >= 0; --idx) {
+      const uint64_t st_comp = rotate_xorfold::prefold(producers.at(idx).address >> m_cfg_bloom_filter_addr_lsb);
+      bool all_hit = true;
+      for (unsigned i = 0; i < K; ++i) {
+         if (bloom_filter_list.find(rotate_xorfold::hash_i(st_comp, i, N)) == bloom_filter_list.end()) {
+            all_hit = false; break;
+         }
+      }
+      if (all_hit) {
+         microOp.addDependency(producers.at(idx).seqnr);
+         microOp.addMemoryDependency(producers.at(idx).seqnr);
+         m_num_vldq_conflict++;
+         uint64_t found_st_idx;
+         uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
+         if (producerSequenceNumber == INVALID_SEQNR)   // exact では重ならない = false positive
+            m_num_vldq_conflict_false_positive++;
+         return;
+      }
+   }
+}
+
+// tabulation-hash Bloom Filter によるベクトルロードのメモリ依存判定。
+//   config: bloom_filter_length=N(=log2 m) / bloom_filter_num_hashes=k(<=6) / bloom_filter_addr_lsb(粒度)
+//   1 ベクトルロード(isFirst でクリア)の全要素を k ハッシュで bloom に挿入し、
+//   in-flight store(producers) の k ハッシュが全て立っていれば依存ありと判定。
+//   exact アドレスで重ならなければ false positive としてカウント。
+void MemoryDependencies::RegisterBloomFilterTabulation (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
+{
+   const unsigned N = (unsigned) m_cfg_bloom_filter_len;
+   const unsigned K = (unsigned) m_cfg_bloom_filter_num_hashes;   // <=6
+   // tabulation はアドレスのバイトを直接表引きで撹拌するため、粒度シフトのみ(prefold 不要)
+   const uint64_t comp = physicalAddress >> m_cfg_bloom_filter_addr_lsb;
+
+   if (microOp.getMicroOp()->isFirst())
+      bloom_filter_list.clear();
+
+   for (unsigned i = 0; i < K; ++i)
+      bloom_filter_list.insert(tabulation_hash::hash_i(comp, i, N));
+
+   m_num_vldq_conflict_check++;
+
+   for (int idx = producers.size() - 1; idx >= 0; --idx) {
+      const uint64_t st_comp = producers.at(idx).address >> m_cfg_bloom_filter_addr_lsb;
+      bool all_hit = true;
+      for (unsigned i = 0; i < K; ++i) {
+         if (bloom_filter_list.find(tabulation_hash::hash_i(st_comp, i, N)) == bloom_filter_list.end()) {
+            all_hit = false; break;
+         }
+      }
+      if (all_hit) {
+         microOp.addDependency(producers.at(idx).seqnr);
+         microOp.addMemoryDependency(producers.at(idx).seqnr);
+         m_num_vldq_conflict++;
+         uint64_t found_st_idx;
+         uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
+         if (producerSequenceNumber == INVALID_SEQNR)   // exact では重ならない = false positive
+            m_num_vldq_conflict_false_positive++;
+         return;
+      }
+   }
+}
 
 void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowestValidSequenceNumber, uint64_t first_uop_seqnum)
 {
@@ -415,7 +603,10 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
       uint64_t memorySize = microOp.getMicroOp()->getMemoryAccessSize();
 
       if (m_cfg_bloom_filter && microOp.getMicroOp()->isVector()) {
-         RegisterBloomFilter3(microOp, physicalAddress, memorySize);
+         if (m_cfg_bloom_filter_hash == "rotate_xorfold")
+            RegisterBloomFilterRotateXorfold(microOp, physicalAddress, memorySize);
+         else
+            RegisterBloomFilterTabulation(microOp, physicalAddress, memorySize);
       } else {
          if (microOp.getMicroOp()->isVector()) {
             // if (m_cfg_vldq_merge) {
@@ -448,11 +639,32 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
       {
          microOp.addDependency(membar);
       }
+
+      // [MEMTRACE] load を記録 (exact find で真の衝突=store と同一アドレスかを判定)
+      if (FILE *mf = memtrace_get()) {
+         uint64_t idx = 0;
+         uint64_t prod = find(physicalAddress, memorySize, idx);
+         int conf = (prod != INVALID_SEQNR) ? 1 : 0;
+         uint64_t spa = conf ? producers.at(idx).address : 0;
+         std::fprintf(mf, "L,%lu,%lx,%lx,%lu,%d,%d,%lx\n",
+                      (unsigned long)microOp.getSequenceNumber(),
+                      (unsigned long)microOp.getMicroOp()->getInstruction()->getAddress(),
+                      (unsigned long)physicalAddress, (unsigned long)memorySize,
+                      microOp.getMicroOp()->isVector() ? 1 : 0, conf, (unsigned long)spa);
+      }
    }
    else if (microOp.getMicroOp()->isStore())
    {
       uint64_t physicalAddress = microOp.getStoreAccess().phys;
       uint64_t memorySize = microOp.getMicroOp()->getMemoryAccessSize();
+      // [MEMTRACE] store を記録
+      if (FILE *mf = memtrace_get()) {
+         std::fprintf(mf, "S,%lu,%lx,%lx,%lu,%d,,\n",
+                      (unsigned long)microOp.getSequenceNumber(),
+                      (unsigned long)microOp.getMicroOp()->getInstruction()->getAddress(),
+                      (unsigned long)physicalAddress, (unsigned long)memorySize,
+                      microOp.getMicroOp()->isVector() ? 1 : 0);
+      }
       // if (microOp.getMicroOp()->isVector()) {
       //   physicalAddress &= ~(m_l1d_block_size-1);
       //   // memorySize = m_l1d_block_size;

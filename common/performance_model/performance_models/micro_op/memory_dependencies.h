@@ -1,6 +1,7 @@
 #ifndef __MEMORY_DEPENDENCIES_H
 #define __MEMORY_DEPENDENCIES_H
 
+#include <string>
 #include "fixed_types.h"
 #include "circular_queue.h"
 #include "dynamic_micro_op.h"
@@ -16,6 +17,8 @@ class MemoryDependencies
    bool m_cfg_bloom_filter;
    uint64_t m_cfg_bloom_filter_len;
    uint64_t m_cfg_bloom_filter_addr_lsb;
+   uint64_t m_cfg_bloom_filter_num_hashes;   // k: ハッシュ個数 (entropy-fold 版で使用)
+   String m_cfg_bloom_filter_hash;           // "tabulation"(既定) | "rotate_xorfold"
    
    UInt64 m_l1d_block_size;
    UInt64 m_vlen;
@@ -70,9 +73,16 @@ class MemoryDependencies
       void mergeVLDQAddress(DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
       void mergeVLDQAddressMultiSlot(DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
 
+      // ---- 旧版 (未使用, 過去比較・再現用に保持) ----
+      //   RegisterBloomFilter   : 旧3ハッシュ (std::hash恒等 / 弱LCG / mt19937)
+      //   RegisterBloomFilter2/3: region分割等の試作。いずれも setDependencies からは呼ばれない。
       void RegisterBloomFilter (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
       void RegisterBloomFilter2 (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
       void RegisterBloomFilter3 (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
+      // ---- 採用版 ---- tabulation hashing (乗算なし, 等差アドレス破壊, k独立)。setDependencies から使用。
+      void RegisterBloomFilterTabulation (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
+      // ---- 比較版 ---- rotate->XOR-fold (零乗算・零テーブル, 線形)。bloom_filter_hash=rotate_xorfold で使用。
+      void RegisterBloomFilterRotateXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
 
    private:
       // 最小の2のべき乗を返す（例: 130 -> 256）
