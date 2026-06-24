@@ -83,6 +83,8 @@ class MemoryDependencies
       void RegisterBloomFilterTabulation (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
       // ---- 比較版 ---- rotate->XOR-fold (零乗算・零テーブル, 線形)。bloom_filter_hash=rotate_xorfold で使用。
       void RegisterBloomFilterRotateXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
+      // ---- 比較版 ---- per-chunk rotate->XOR-fold (チャンク別回転でkernel分離)。bloom_filter_hash=rotchunk_xorfold。
+      void RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize);
 
    private:
       // 最小の2のべき乗を返す（例: 130 -> 256）

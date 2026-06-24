@@ -515,6 +515,37 @@ namespace rotate_xorfold {
   }
 }
 
+// ===========================================================================
+// per-chunk rotate -> XOR-fold (rotchunk, 2026-06-24)
+//   旧 rotate_xorfold は「30bit全体を回転してから畳む」ため、回転が畳み込みの
+//   剰余類分割と可換 → どのハッシュでも同じ comp ビットの組が同じバケツビットに
+//   集まり kernel を共有 (k を増やしても衝突が減らない)。
+//   本版は comp を N bit チャンクに分け、チャンク c をハッシュ i ごとに違う量
+//   R[i][c]=(i*(c+1)) mod N だけ回してから XOR で畳む。これで XOR される
+//   comp ビットの組がハッシュごとに変わり、k 個のハッシュの kernel が別々になる。
+//   Python proxy(HPCG distinct addr): N10/k3 の署名衝突 100%(旧)->11.5%(本版)。
+//   prefold は rotate_xorfold のものを再利用。
+// ===========================================================================
+namespace rotchunk_xorfold {
+  static const unsigned W = 30;
+  static inline unsigned rotN(unsigned x, unsigned r, unsigned N) {
+     r %= N;
+     if (r == 0) return x & ((1u << N) - 1);
+     return ((x << r) | (x >> (N - r))) & ((1u << N) - 1);
+  }
+  // 30bit comp を per-chunk rotate -> XOR-fold で N bit hash (i番目)
+  static inline uint64_t hash_i(uint64_t comp, unsigned i, unsigned N) {
+     const unsigned nch = (W + N - 1) / N;     // N bit チャンク数 (端数切上げ)
+     uint64_t h = 0;
+     for (unsigned c = 0; c < nch; ++c) {
+        unsigned chunk = (unsigned)((comp >> (c * N)) & ((1u << N) - 1));
+        unsigned r = (i * (c + 1)) % N;        // チャンク別・ハッシュ別の回転量
+        h ^= rotN(chunk, r, N);
+     }
+     return h & ((1ULL << N) - 1);
+  }
+}
+
 // rotate->XOR-fold Bloom Filter 版 (tabulation と同 I/F, hash だけ差し替え)。
 void MemoryDependencies::RegisterBloomFilterRotateXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
 {
@@ -535,6 +566,42 @@ void MemoryDependencies::RegisterBloomFilterRotateXorfold (DynamicMicroOp &micro
       bool all_hit = true;
       for (unsigned i = 0; i < K; ++i) {
          if (bloom_filter_list.find(rotate_xorfold::hash_i(st_comp, i, N)) == bloom_filter_list.end()) {
+            all_hit = false; break;
+         }
+      }
+      if (all_hit) {
+         microOp.addDependency(producers.at(idx).seqnr);
+         microOp.addMemoryDependency(producers.at(idx).seqnr);
+         m_num_vldq_conflict++;
+         uint64_t found_st_idx;
+         uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
+         if (producerSequenceNumber == INVALID_SEQNR)   // exact では重ならない = false positive
+            m_num_vldq_conflict_false_positive++;
+         return;
+      }
+   }
+}
+
+// per-chunk rotate->XOR-fold Bloom Filter 版 (rotate_xorfold の hash_i だけ差し替え)。
+void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
+{
+   const unsigned N = (unsigned) m_cfg_bloom_filter_len;
+   const unsigned K = (unsigned) m_cfg_bloom_filter_num_hashes;   // <=6
+   const uint64_t comp = rotate_xorfold::prefold(physicalAddress >> m_cfg_bloom_filter_addr_lsb);
+
+   if (microOp.getMicroOp()->isFirst())
+      bloom_filter_list.clear();
+
+   for (unsigned i = 0; i < K; ++i)
+      bloom_filter_list.insert(rotchunk_xorfold::hash_i(comp, i, N));
+
+   m_num_vldq_conflict_check++;
+
+   for (int idx = producers.size() - 1; idx >= 0; --idx) {
+      const uint64_t st_comp = rotate_xorfold::prefold(producers.at(idx).address >> m_cfg_bloom_filter_addr_lsb);
+      bool all_hit = true;
+      for (unsigned i = 0; i < K; ++i) {
+         if (bloom_filter_list.find(rotchunk_xorfold::hash_i(st_comp, i, N)) == bloom_filter_list.end()) {
             all_hit = false; break;
          }
       }
@@ -605,6 +672,8 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
       if (m_cfg_bloom_filter && microOp.getMicroOp()->isVector()) {
          if (m_cfg_bloom_filter_hash == "rotate_xorfold")
             RegisterBloomFilterRotateXorfold(microOp, physicalAddress, memorySize);
+         else if (m_cfg_bloom_filter_hash == "rotchunk_xorfold")
+            RegisterBloomFilterRotchunkXorfold(microOp, physicalAddress, memorySize);
          else
             RegisterBloomFilterTabulation(microOp, physicalAddress, memorySize);
       } else {
