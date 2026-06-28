@@ -140,6 +140,7 @@ private:
    UInt64 scalar_load_queue;
    UInt64 scalar_store_queue;
    bool m_cfg_bloom_filter;
+   bool m_cfg_vldq_assign_inorder;  // true: in-order(予約グループ)vec load にも VLDQ を割り当てる(スキップ無効化)
    UInt64 m_vlen;
 
    uint64_t nextSequenceNumber;
@@ -401,7 +402,8 @@ private:
          return false;
       }
       // [VLDQ-INORDER-SKIP] in-order と判定された vec load は VLDQ を取らない。
-      if (is_dyn_inorder_vecload(uop)) {
+      // vldq_assign_inorder=true なら skip を無効化し in-order load にも VLDQ を割り当てる(比較用)。
+      if (!m_cfg_vldq_assign_inorder && is_dyn_inorder_vecload(uop)) {
          return false;
       }
       if (m_cfg_bloom_filter) {
@@ -417,7 +419,7 @@ private:
          return false;
       }
       // assign で取らなかった load は release もしない (対称性)。
-      if (is_dyn_inorder_vecload(uop)) {
+      if (!m_cfg_vldq_assign_inorder && is_dyn_inorder_vecload(uop)) {
          return false;
       }
       if (m_cfg_bloom_filter) {

@@ -83,6 +83,7 @@ RobTimer::RobTimer(
       , scalar_load_queue (([core]() -> UInt64 { UInt64 val = Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/outstanding_loads", core->getId()); return (val == 0) ? static_cast<UInt64>(1024) : val; })())
       , scalar_store_queue(([core]() -> UInt64 { UInt64 val = Sim()->getCfg()->getIntArray("perf_model/core/rob_timer/outstanding_loads", core->getId()); return (val == 0) ? static_cast<UInt64>(1024) : val; })())
       , m_cfg_bloom_filter(Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/bloom_filter", 0))
+      , m_cfg_vldq_assign_inorder(Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/vldq_assign_inorder", 0))
       , m_vlen(Sim()->getCfg()->getIntArray("general/vlen", core->getId()))
       , nextSequenceNumber(0)
       , will_skip(false)
@@ -2647,6 +2648,20 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
       ++num_committed;
       if (num_committed == commitWidth)
          break;
+   }
+
+   // 計装(2026-06-18): リタイアが「ROB先頭が未完(done>now)」で止まった真の犯人を記録。
+   // commitWidth で止まった/rob空 の場合は除外(= retire は前進できている)。
+   if (enable_reserve_log && rob.size() && num_committed < commitWidth && rob.front().done > now) {
+      RobEntry *b = &rob.front();
+      long dcyc = (long)SubsecondTime::divideRounded(b->done - now, m_core->getDvfsDomain()->getPeriod());
+      int doneInf = (b->done == SubsecondTime::MaxTime()) ? 1 : 0;
+      int issInf  = (b->issued == SubsecondTime::MaxTime()) ? 1 : 0;
+      fprintf(stderr, "RETSTALL pc=%08lx vS=%d doneInf=%d issuedInf=%d vstq=%ld vstqmax=%ld committed=%lu\n",
+              (unsigned long)b->uop->getMicroOp()->getInstruction()->getAddress(),
+              (int)b->uop->getMicroOp()->isVecStore(), doneInf, issInf,
+              (long)vec_store_queue, (long)vec_store_queue_max, (unsigned long)num_committed);
+      (void)dcyc;
    }
 
    if (rob.size())
