@@ -187,7 +187,11 @@ class DynamicMicroOp
 
       bool isNormalInst () { return !isReserveInst() && !isStrongPriorityInst(); }
 
-      bool isUseNormalRegisterGroup () { return isNormalInst() || isStrongPriorityInst(); }
+      bool isUseNormalRegisterGroup () {
+         // (乙, 2026-07-07): in-order(reserve)は rename 物理レジスタを確保しない(load 含む)。
+         // 甲の回避策(reserve vec load を normal 群へ強制)は撤廃。会計は「in-order=確保0・計上0」に統一する。
+         return isNormalInst() || isStrongPriorityInst();
+      }
       bool isUseReserveRegisterGroup () { return !isUseNormalRegisterGroup(); }
 
       inline void setLPIQ () { this->m_is_in_lpiq = true; }

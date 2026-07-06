@@ -468,11 +468,20 @@ private:
    size_t m_num_vecload = 0;
    size_t m_num_vecload_hit = 0;
    size_t m_num_vecload_reserve = 0;  // 計装(2026-06-17): in-order(Reserve)に倒されたベクトルロード数。Normal=num_vecload-reserve
+   size_t m_num_vecload_reserve_hit = 0;  // 計装(2026-07-05): reserve(in-order)判定 かつ L1D ヒットのロード数。
+                                          // これ1個で判定×実際の混同行列が完成する:
+                                          //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
+                                          //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
    inline void UpdateVecLoadHit (bool is_cache_hit, bool is_reserve) {
       m_num_vecload++;
       m_num_vecload_hit = m_num_vecload_hit + is_cache_hit;
       m_num_vecload_reserve += is_reserve;
+      m_num_vecload_reserve_hit += (is_cache_hit && is_reserve);
    }
+   // 計装(2026-07-05): 全ベクトル命令の in-order(Reserve) 分類比率用。retire ループ(isFirst)で
+   // 命令単位に計数するので inst-vec-reserve-count(uop/replay で過大計上)より信頼できる。
+   size_t m_num_vecinst = 0;
+   size_t m_num_vecinst_reserve = 0;
 
    // 統計情報 : プリロードがどれくらい発行されたか
    std::unordered_map<UInt64, std::pair<UInt64, String>> m_preload_stats;  // first: PC, second: <Count, assembly>
@@ -583,6 +592,7 @@ private:
      UInt64 pc;
      bool ignore;
      bool hit_history;
+     bool inorder_ok;   // item C (2026-07-07): hit 優勢 load 自身を in-order 実行してよい印。ignore で無効化可。
   };
   std::deque<regflow_trigger_entry_t> m_regflow_ino_trigger_table;  // 最大8エントリ。ignore=true の場合は無視フラグが立っている
 
