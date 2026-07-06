@@ -68,20 +68,23 @@ public:
      * Check and update saturation counter for cache hit/miss
      *
      * @param pc: PC of the instruction
-     * @param latency: latency of the instruction
+     * @param is_hit: true if the memory access hit in cache (not DRAM). 純キャッシュ hit_where 信号。
+     *   旧実装は latency<=4 で判定していたが、latency はメモリ待ち行列(queue_model)込みのため、
+     *   待ち行列律速の load(実ヒットでも latency>4)を誤ってミス扱いし、トリガが振動していた。
+     *   ここは hit_where ベース(getCacheHitWithinL2And, L1/L2=Hit)にして待ち行列の影響を除く (2026-07-07, item(A))。
      * @param miss: true if the memory access of the PC is high possibility MISS, it means saturated counter.
      * @return true if the saturation counter is updated,
      */
-    bool Update (UInt64 pc, UInt64 latency, bool &miss) {
+    bool Update (UInt64 pc, bool is_hit, bool &miss) {
         std::size_t hash = hashPC(pc);
         auto& stats = m_mem_stats[hash];
-        
+
         // PCをセット（まだセットされていない場合、またはハッシュ衝突で異なるPCが入っている場合は更新）
         if (stats.pc == 0 || stats.pc != pc) {
             stats.pc = pc;
         }
 
-        bool hit = latency <= 4;
+        bool hit = is_hit;
         bool updated = false;
         SInt8 THRESHOLD = 2;
         SInt8 THRESHOLD_MAX = 4;

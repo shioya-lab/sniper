@@ -105,6 +105,21 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
       RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: High miss-rate detected at PC=%08lx(SeqID=%ld) (counter=%d, threshold=%d)\n",
               now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter, m_MISS_RATE_THRESHOLD);
 
+      // 再ミス化時の復帰 (2026-07-07): 既にテーブルにあり ignore 抑制中の load が
+      // 再び高ミスに転じたら ignore=false に戻して発火を復帰させる(下の add は
+      // none_of で弾かれ再追加されないため、ここで明示的に復帰させる必要がある)。
+      {
+        auto react_it = std::find_if(
+            m_regflow_ino_trigger_table.begin(),
+            m_regflow_ino_trigger_table.end(),
+            [pc](const regflow_trigger_entry_t &e) { return e.pc == pc; });
+        if (react_it != m_regflow_ino_trigger_table.end() && react_it->ignore) {
+          react_it->ignore = false;
+          RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Re-activating PC=%08lx(SeqID=%ld) (ignore=false, counter=%d >= threshold again)\n",
+                  now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter);
+        }
+      }
+
       // 祖先トリガの存在判定: ooo_dependency を参照する高負荷ロードなら、近傍の既存トリガに無視フラグ
       bool depends_on_trigger = false;
       for (uint32_t i = 0; i < entry->uop->getMicroOp()->getSourceRegistersLength(); i++) {
@@ -129,6 +144,25 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
             }
           }
         }
+      }
+    }
+    // カウンタ低下時の発火抑制 (2026-07-07): 一度トリガ化した load が
+    // ヒット優勢 (counter <= -threshold) に転じたら ignore ビットを立てて発火を止める。
+    // erase せず ignore にするのは、再ミス化したとき(上の counter>=threshold 側で)
+    // ignore=false に戻して即復帰でき、テーブルの位置(FIFO順)も保てるため。既存の
+    // ignore 機構(祖先トリガ抑制)と同じ「!ignore のみ発火」判定をそのまま利用する。
+    // ヒステリシス(登録/復帰 >= +threshold / 抑制 <= -threshold)で境界のばたつきを防ぐ。
+    // これが無いと cold-start だけ高ミスだった load が恒久トリガとして居座り、
+    // キャッシュに優しくなった後も消費側を過剰に in-order 化し続ける (sticky trigger)。
+    else if (counter <= -m_MISS_RATE_THRESHOLD) {
+      auto sup_it = std::find_if(
+          m_regflow_ino_trigger_table.begin(),
+          m_regflow_ino_trigger_table.end(),
+          [pc](const regflow_trigger_entry_t &e) { return e.pc == pc; });
+      if (sup_it != m_regflow_ino_trigger_table.end() && !sup_it->ignore) {
+        sup_it->ignore = true;
+        RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Suppressing PC=%08lx(SeqID=%ld) (ignore=true, counter=%d <= -threshold, now hit-dominant)\n",
+                now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter);
       }
     }
 

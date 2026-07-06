@@ -356,6 +356,9 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "num_vecload", &m_num_vecload);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_l1d_hit", &m_num_vecload_hit);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve", &m_num_vecload_reserve);
+   registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve_hit", &m_num_vecload_reserve_hit);
+   registerStatsMetric("rob_timer", core->getId(), "num_vecinst", &m_num_vecinst);
+   registerStatsMetric("rob_timer", core->getId(), "num_vecinst_reserve", &m_num_vecinst_reserve);
    // consume-based clear 内部統計 (2026-06-17)
    registerStatsMetric("rob_timer", core->getId(), "regflow_consume_marks", &registerDependencies->stat_consume_marks);
    registerStatsMetric("rob_timer", core->getId(), "regflow_branch_pclear", &registerDependencies->stat_branch_pclear);
@@ -910,6 +913,11 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
       if ((*it)->isFirst()) {
          m_inst_type_count[(*it)->getMicroOp()->getSubtype()]++;
          m_inst_total++;
+         // 計装(2026-07-05): 全ベクトル命令の in-order(Reserve)分類比率(命令単位, retire時)
+         if ((*it)->getMicroOp()->isVector()) {
+            m_num_vecinst++;
+            if ((*it)->isReserveInst()) m_num_vecinst_reserve++;
+         }
       }
 
       if ((*it)->getMicroOp()->isX87()) m_uops_x87++;
@@ -1794,6 +1802,13 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
             } else {
                // fprintf(stderr, "\n");
             }
+            // reserve miss 検出用の hit_where 信号を last_uop に累積 (2026-07-07, item(A))。
+            // L1/L2 ヒットを Hit、L3/DRAM を Miss とする(L2 まで OoO で隠せる想定)。
+            last_uop->setCacheHitWithinL2And (
+                res.hit_where == HitWhere::where_t::L1_OWN ||
+                res.hit_where == HitWhere::where_t::L2_OWN ||
+                res.hit_where == HitWhere::where_t::L1_SIBLING ||
+                res.hit_where == HitWhere::where_t::L2_SIBLING);
 
             if (uop.isLast()) {
                ROB_DEBUG_PRINTF ("uop_max_latency: last pc = %08lx, uop_idx=%ld, max_latency=%ld\n",
@@ -1801,7 +1816,9 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
                      uop.getSequenceNumber(),
                      uop.getMemMaxLatency());
                bool vec_miss;
-               bool update = m_mem_stats->Update (uop.getMicroOp()->getInstruction()->getAddress(), uop.getMemMaxLatency(), vec_miss);
+               // 旧: getMemMaxLatency()(待ち行列込みレイテンシ)→ 待ち行列律速 load が誤ミス判定→トリガ振動。
+               // 新: getCacheHitWithinL2And()(純 hit_where, L1/L2=Hit)で待ち行列の影響を排除。
+               bool update = m_mem_stats->Update (uop.getMicroOp()->getInstruction()->getAddress(), uop.getCacheHitWithinL2And(), vec_miss);
 
                if (entry->kanata_registered) {
                   KANATA_PRINTF ("L\t%ld\t%d\tMemMaxLatency=%ld\n", entry->global_sequence_id, 2, uop.getMemMaxLatency());

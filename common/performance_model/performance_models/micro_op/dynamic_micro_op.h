@@ -252,6 +252,13 @@ class DynamicMicroOp
       }
       inline bool getCacheLastHitAnd () { return m_is_cache_hit_last; }
 
+      // reserve(PRAVE)の miss 検出用: L2 ヒットまでを Hit とみなす純 hit_where 信号 (2026-07-07, item(A))。
+      // latency ではなく hit_where ベースなので待ち行列(queue_model)の影響を受けない。
+      // 全 sub-access が L1/L2 ヒットのときだけ Hit (&= で累積)。last 要素で読む。
+      bool m_is_cache_hit_within_l2 = true;
+      void setCacheHitWithinL2And (bool hit) { m_is_cache_hit_within_l2 &= hit; }
+      inline bool getCacheHitWithinL2And () { return m_is_cache_hit_within_l2; }
+
       void setAddress(const Memory::Access& loadAccess) { this->address = loadAccess; }
       const Memory::Access& getAddress(void) const { return this->address; }
 
