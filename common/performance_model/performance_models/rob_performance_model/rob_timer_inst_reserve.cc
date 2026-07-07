@@ -174,9 +174,24 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
           m_regflow_ino_trigger_table.begin(),
           m_regflow_ino_trigger_table.end(),
           [pc](const regflow_trigger_entry_t &e) { return e.pc == pc; });
-      if (hit_it != m_regflow_ino_trigger_table.end() && !hit_it->inorder_ok) {
-        hit_it->inorder_ok = true;
-        RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) marked inorder_ok (counter=%d <= -threshold, hit-dominant)\n",
+      if (hit_it != m_regflow_ino_trigger_table.end()) {
+        if (!hit_it->inorder_ok) {
+          hit_it->inorder_ok = true;
+          RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) marked inorder_ok (counter=%d <= -threshold, hit-dominant)\n",
+                  now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter);
+        }
+      } else {
+        // 未登録の hit 優勢 load を inorder_ok=true で新規登録 (item C 改, 2026-07-07)。
+        // これが無いと「一度もミスせずテーブルに入らない純ヒット load」が永遠に in-order 化されない
+        // (テーブル登録は従来 counter>=threshold=MISS でしか起きなかった)。全ヒット→全 in-order を実現する。
+        if (m_regflow_ino_trigger_table.size() >= 8) {
+          UInt64 removed_pc = m_regflow_ino_trigger_table.front().pc;
+          m_regflow_ino_trigger_table.pop_front();
+          RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Table full, removing oldest PC=%08lx(SeqID=%ld) (for inorder_ok add)\n",
+                  now.getCycleCount(), removed_pc, entry->uop->getSequenceNumber());
+        }
+        m_regflow_ino_trigger_table.push_back({pc, false, false, true});  // inorder_ok=true で登録
+        RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Added PC=%08lx(SeqID=%ld) to table as inorder_ok (hit-dominant, never-missed, counter=%d)\n",
                 now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter);
       }
     }
