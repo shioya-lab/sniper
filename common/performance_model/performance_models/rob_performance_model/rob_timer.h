@@ -391,7 +391,12 @@ private:
            m_vec_reserve_policy == vec_reserve_policy_t::VecReserveNWindow ||
            m_vec_reserve_policy == vec_reserve_policy_t::VecReserveFlow   ||
            m_vec_reserve_policy == vec_reserve_policy_t::VecReserveStatic) &&
-          uop->isUseReserveRegisterGroup()) {
+          !uop->getVecNormalAtAlloc()) {
+         // [VLDQ-deadlock fix 2026-07-08] live な isUseReserveRegisterGroup() は多uop 命令の
+         // first/last で食い違い、is_vldq_assign(first uop)と is_vldq_release(last uop)が
+         // 非対称になって VLDQ がリーク→枯渇→dispatch デッドロック(pr_road 等 graph)。
+         // register-fix で全 uop へ記録した first uop の確保決定(getVecNormalAtAlloc)で
+         // 判定し first/last を一致させる(in-order = 実レジスタ未確保 = !normal)。
          return true;
       }
       return false;

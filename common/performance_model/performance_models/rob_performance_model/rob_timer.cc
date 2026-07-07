@@ -2876,7 +2876,12 @@ void RobTimer::countOutstandingMemop(SubsecondTime time)
 
 void RobTimer::printRob(bool is_output, bool enable_check)
 {
-   if (Sim()->getCfg()->getBoolArray("log/regression_mode", m_core->getId())) {
+   // printRob は毎サイクル呼ばれる。regression_mode の config 参照(文字列パスの
+   // boost::split パース)を毎サイクル行うと高cycleベンチで支配的になる(perf で ~12%)。
+   // regression_mode は静的設定なので初回だけ参照してキャッシュする。
+   static const bool s_regression_mode =
+       Sim()->getCfg()->getBoolArray("log/regression_mode", m_core->getId());
+   if (s_regression_mode) {
       return;
    }
 
