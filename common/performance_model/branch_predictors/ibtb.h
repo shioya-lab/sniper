@@ -21,7 +21,7 @@ class IndirectBranchTargetBuffer : BranchPredictor
   // Report if we have a iBTB hit
   // Index = [13:6]
   // Tag = [14,5:0]
-  bool predict(bool indirect, IntPtr ip, IntPtr target)
+  bool predict(bool indirect, bool is_conditional, IntPtr ip, IntPtr target)
   {
     UInt32 index;
     index = ip ^ history;
@@ -40,7 +40,7 @@ class IndirectBranchTargetBuffer : BranchPredictor
     return false;
   }
 
-  void update(bool predicted, bool actual, bool indirect, IntPtr ip, IntPtr target)
+  void update(bool predicted, bool actual, bool indirect, bool is_conditional, IntPtr ip, IntPtr target)
   {
 
     UInt32 index;

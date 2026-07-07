@@ -35,11 +35,11 @@ A53BranchPredictor::A53BranchPredictor(String name, core_id_t core_id)
 {
 }
 
-void A53BranchPredictor::update(bool predicted, bool actual, bool indirect, IntPtr ip, IntPtr target) {
+void A53BranchPredictor::update(bool predicted, bool actual, bool indirect, bool is_conditional, IntPtr ip, IntPtr target) {
    updateCounters(predicted, actual);
 
    if (indirect) {
-      ibtb.update(predicted, actual, indirect, ip, target);
+      ibtb.update(predicted, actual, indirect, is_conditional, ip, target);
       return;
    }
 
@@ -51,10 +51,10 @@ void A53BranchPredictor::update(bool predicted, bool actual, bool indirect, IntP
    m_branch_history_register[registerIndex] = (registerValue << 1) | actual;
 }
 
-bool A53BranchPredictor::predict(bool indirect, IntPtr ip, IntPtr target) {
+bool A53BranchPredictor::predict(bool indirect, bool is_conditional, IntPtr ip, IntPtr target) {
 
    if (indirect) {
-      return ibtb.predict(indirect, ip, target);
+      return ibtb.predict(indirect, is_conditional, ip, target);
    }
 
    char registerIndex = ip%m_num_registers;

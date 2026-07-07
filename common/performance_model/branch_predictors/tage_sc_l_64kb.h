@@ -44,13 +44,18 @@ public:
 
     }
 
-    virtual bool predict(bool indirect, IntPtr ip, IntPtr target) override
+    virtual bool predict(bool indirect, bool is_conditional, IntPtr ip, IntPtr target) override
     {
-        return indirect ? m_ibtb.predict(indirect, ip, target) :
-                          m_predictor.GetPrediction(ip);
+        if (indirect)
+            return m_ibtb.predict(indirect, is_conditional, ip, target);
+        // 無条件直接分岐(j / 直接 call 等)は常に taken。TAGE 条件予測器の状態(GI[]/HitBank)を
+        // 触らず taken を返す。GetPrediction を呼ぶと条件テーブルを無条件分岐で汚染するため。
+        if (!is_conditional)
+            return true;
+        return m_predictor.GetPrediction(ip);
     }
 
-    virtual void update(bool predicted, bool actual, bool indirect, IntPtr ip, IntPtr target) override
+    virtual void update(bool predicted, bool actual, bool indirect, bool is_conditional, IntPtr ip, IntPtr target) override
     {
         updateCounters(predicted, actual);
 
@@ -60,12 +65,20 @@ public:
             // ここで UpdatePredictor を呼ぶと、直前の別分岐の GetPrediction が残した GI[]/HitBank を
             // 流用して TAGE 条件テーブルを誤インデックスで上書き=汚染してしまう。
             // CBP2016 の作法どおり TrackOtherInst(履歴更新のみ・テーブル非学習)に回す。
-            m_predictor.TrackOtherInst(ip, OPTYPE_JMP_INDIRECT_UNCOND, actual, target);
-            m_ibtb.update(predicted, actual, indirect, ip, target);
+            // 条件付き間接分岐(まれ)も含め、間接は履歴更新のみとする。
+            OpType ot = is_conditional ? OPTYPE_JMP_INDIRECT_COND : OPTYPE_JMP_INDIRECT_UNCOND;
+            m_predictor.TrackOtherInst(ip, ot, actual, target);
+            m_ibtb.update(predicted, actual, indirect, is_conditional, ip, target);
+        }
+        else if (!is_conditional)
+        {
+            // 無条件直接分岐: 条件テーブルを学習させず、グローバル/パス履歴のみ更新する。
+            // (旧実装は OPTYPE_JMP_DIRECT_COND 扱いで条件テーブルと履歴を汚染していた)
+            m_predictor.TrackOtherInst(ip, OPTYPE_JMP_DIRECT_UNCOND, actual, target);
         }
         else
         {
-            // 直接分岐は GetPrediction(predict 時)とペアで条件テーブルを学習。
+            // 条件付き直接分岐のみ GetPrediction(predict 時)とペアで条件テーブルを学習。
             m_predictor.UpdatePredictor(ip, OPTYPE_JMP_DIRECT_COND, actual, predicted, target);
         }
 

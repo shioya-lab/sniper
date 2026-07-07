@@ -62,7 +62,9 @@ void InstructionModeling::handleBasicBlock(THREADID thread_id)
 static void handleBranch(THREADID thread_id, ADDRINT eip, BOOL taken, ADDRINT target)
 {
    assert(localStore[thread_id].dynins);
-   localStore[thread_id].dynins->addBranch(taken, target, false);
+   // Pin frontend does not classify branch type here; preserve prior behavior
+   // (treated as a direct conditional branch).
+   localStore[thread_id].dynins->addBranch(taken, target, false, true);
 }
 
 static void handleBranchWarming(THREADID thread_id, ADDRINT eip, BOOL taken, ADDRINT target)
@@ -71,7 +73,7 @@ static void handleBranchWarming(THREADID thread_id, ADDRINT eip, BOOL taken, ADD
    assert(core);
    PerformanceModel *prfmdl = core->getPerformanceModel();
 
-   bool mispredict = core->accessBranchPredictor(eip, taken, false, target);
+   bool mispredict = core->accessBranchPredictor(eip, taken, false, true, target);
    if (mispredict)
       prfmdl->handleBranchMispredict();
 }

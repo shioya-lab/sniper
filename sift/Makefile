@@ -1,4 +1,4 @@
-SOURCES=$(filter-out siftdump.cc,$(wildcard *.cc))
+SOURCES=$(filter-out siftdump.cc sift2cbp.cc,$(wildcard *.cc))
 OBJECTS=$(patsubst %.cc,%.o,$(SOURCES))
 TARGET=libsift.a
 
@@ -22,7 +22,7 @@ else
    endif
 endif
 
-all : $(TARGET) siftdump recorder
+all : $(TARGET) siftdump sift2cbp recorder
 
 .PHONY : recorder
 
@@ -39,6 +39,10 @@ $(TARGET) : $(OBJECTS)
 	$(_CMD) $(AR) rcs $@ $^
 
 siftdump : siftdump.o $(TARGET)
+	$(_MSG) '[CXX   ]' $(subst $(shell readlink -f $(SIM_ROOT))/,,$(shell readlink -f $@))
+	$(_CMD) $(CXX) $(CXXFLAGS_ARCH) -o $@ $^ -L. -lsift -lz
+
+sift2cbp : sift2cbp.o $(TARGET)
 	$(_MSG) '[CXX   ]' $(subst $(shell readlink -f $(SIM_ROOT))/,,$(shell readlink -f $@))
 	$(_CMD) $(CXX) $(CXXFLAGS_ARCH) -o $@ $^ -L. -lsift -lz
 

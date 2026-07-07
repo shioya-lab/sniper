@@ -214,15 +214,15 @@ Core::hookPeriodicInsCall()
 }
 
 bool
-Core::accessBranchPredictor(IntPtr eip, bool taken, bool indirect, IntPtr target)
+Core::accessBranchPredictor(IntPtr eip, bool taken, bool indirect, bool is_conditional, IntPtr target)
 {
    PerformanceModel *prfmdl = getPerformanceModel();
    BranchPredictor *bp = prfmdl->getBranchPredictor();
 
    if (bp)
    {
-      bool prediction = bp->predict(indirect, eip, target);
-      bp->update(prediction, taken, indirect, eip, target);
+      bool prediction = bp->predict(indirect, is_conditional, eip, target);
+      bp->update(prediction, taken, indirect, is_conditional, eip, target);
       return (prediction != taken);
    }
    else

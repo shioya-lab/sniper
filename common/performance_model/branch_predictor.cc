@@ -5,6 +5,8 @@
 #include "a53branchpredictor.h"
 #include "tage_sc_l_64kb.h"
 #include "hashed_perceptron_main.hpp"
+#include "bimodal_branch_predictor.h"
+#include "gshare_branch_predictor.h"
 #include "config.hpp"
 #include "stats.h"
 
@@ -58,6 +60,14 @@ BranchPredictor* BranchPredictor::create(core_id_t core_id)
       }
       else if (type == "hashed_perceptron_64kb") {
          return new HashedPerceptron("branch_predictor", core_id);
+      }
+      else if (type == "bimodal") {
+         // 2^16 = 65536 2-bit counters (16KB), PC-indexed
+         return new BimodalBranchPredictor("branch_predictor", core_id, 65536);
+      }
+      else if (type == "gshare") {
+         // 16-bit global history -> 2^16 2-bit counters (16KB)
+         return new GShareBranchPredictor("branch_predictor", core_id, 16);
       }
       else
       {

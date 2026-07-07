@@ -505,7 +505,9 @@ void TraceThread::handleCacheOnlyFunc(uint8_t icount, Sift::CacheOnlyType type, 
       case Sift::CacheOnlyBranchNotTaken:
       {
          bool taken = (type == Sift::CacheOnlyBranchTaken);
-         bool mispredict = core->accessBranchPredictor(eip, taken, false, address);
+         // Cache-only path has no decoded instruction; treat as conditional (the
+         // taken/not-taken outcome is only meaningful for conditional branches).
+         bool mispredict = core->accessBranchPredictor(eip, taken, false, true, address);
          if (mispredict)
             core->getPerformanceModel()->handleBranchMispredict();
          break;
@@ -558,7 +560,7 @@ void TraceThread::handleInstructionWarmup(Sift::Instruction &inst, Sift::Instruc
 
    if (inst.is_branch)
    {
-      bool mispredict = core->accessBranchPredictor(inst.sinst->addr, inst.taken, dec_inst.is_indirect_branch(), next_inst.sinst->addr);
+      bool mispredict = core->accessBranchPredictor(inst.sinst->addr, inst.taken, dec_inst.is_indirect_branch(), dec_inst.is_conditional_branch(), next_inst.sinst->addr);
       if (mispredict)
          core->getPerformanceModel()->handleBranchMispredict();
    }
@@ -696,7 +698,7 @@ void TraceThread::handleInstructionDetailed(Sift::Instruction &inst, Sift::Instr
 
    if (inst.is_branch)
    {
-      dynins->addBranch(inst.taken, next_inst.sinst->addr, dec_inst.is_indirect_branch());
+      dynins->addBranch(inst.taken, next_inst.sinst->addr, dec_inst.is_indirect_branch(), dec_inst.is_conditional_branch());
    }
 
    // Ignore memory-referencing operands in NOP instructions
