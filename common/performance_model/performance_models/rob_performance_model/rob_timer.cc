@@ -1628,6 +1628,21 @@ bool RobTimer::allocateRegister (RobEntry *entry, SubsecondTime **cpiFrontEnd)
       }
    }
 
+   // item(A-fix, 2026-07-07): vec dest の確保が成立したら「first uop が normal 群か(=実レジスタ確保)」を
+   // 全 uop へ記録。first は自身の判定、非first は first の記録を継承。release/再カウントはこれを見る。
+   if (!allocate_fail
+       && uop->getMicroOp()->getDestinationRegistersLength() != 0
+       && Sim()->getDecoder()->is_reg_vector(uop->getMicroOp()->getDestinationRegister(0))) {
+      if (uop->getMicroOp()->isFirst()) {
+         uop->setVecNormalAtAlloc(uop->isUseNormalRegisterGroup());
+      } else {
+         UInt64 fidx = 1;
+         RobEntry *fe = findEntryBySequenceNumber(uop->getSequenceNumber() - fidx);
+         while (!fe->uop->isFirst()) { fidx++; fe = findEntryBySequenceNumber(uop->getSequenceNumber() - fidx); }
+         uop->setVecNormalAtAlloc(fe->uop->getVecNormalAtAlloc());
+      }
+   }
+
    return allocate_fail;
 }
 
@@ -1649,12 +1664,13 @@ void RobTimer::releaseRegister (RobEntry *entry)
    }
 
    if (isUseNonpriVector(m_vec_reserve_policy) &&
-         entry->uop->isUseReserveRegisterGroup()) {
-      // 予約命令の場合
+         !entry->uop->getVecNormalAtAlloc()) {
+      // 確保時に実レジスタ未確保(reserve群)だった=解放しない (A-fix, 2026-07-07)。
+      // last uop の reserve 状態でなく alloc 時の記録で判定 → 多uop の first/last 不整合でも会計整合。
       return;
    }
 
-   if (entry->uop->isUseReserveRegisterGroup()) {
+   if (!entry->uop->getVecNormalAtAlloc()) {  // (A-fix) alloc 時の記録で判定
       if (unlikely(m_reg_manager->ReleaseRegister (entry->uop))) {
          printRob(true, false);
          LOG_ASSERT_ERROR(false, "Cycle=%ld ReleaseRegister failed", now.getCycleCount());
@@ -2941,7 +2957,7 @@ void RobTimer::printRob(bool is_output, bool enable_check)
          if (!e->uop->getRegisterAllocated()) {
             DEBUG_COUT_IF (state, "    ");
          } else if (isUseNonpriVector (m_vec_reserve_policy)) {
-            if (e->uop->isUseNormalRegisterGroup()) {
+            if (e->uop->getVecNormalAtAlloc()) {  // (A-fix) alloc 時の記録で計数(reserve状態の再評価でない)
                vecreg_normal_alloc_count++;
                DEBUG_COUT_IF (state, std::setw(3) << (vecreg_normal_alloc_count) << ' ');
                normal_decided = true;

@@ -194,6 +194,14 @@ class DynamicMicroOp
       }
       bool isUseReserveRegisterGroup () { return !isUseNormalRegisterGroup(); }
 
+      // item(A-fix, 2026-07-07): 確保時に決めた「first uop が normal 群=実レジスタを確保したか」を
+      // 全 uop へ記録し、alloc/release/再カウントをこの値に一元化する。多uop 命令で firing により
+      // first/last の reserve 状態が食い違っても(alloc=first / release=last)会計が +1 drift しない。
+      // reserve 状態(スケジューリング)は変えず、レジスタ会計のみ整合させる。
+      bool m_vec_normal_at_alloc = false;
+      void setVecNormalAtAlloc(bool v) { m_vec_normal_at_alloc = v; }
+      bool getVecNormalAtAlloc() { return m_vec_normal_at_alloc; }
+
       inline void setLPIQ () { this->m_is_in_lpiq = true; }
       inline void unsetLPIQ () { this->m_is_in_lpiq = false; }
       inline bool isInLPIQ () { return this->m_is_in_lpiq; }
