@@ -77,6 +77,8 @@ class StreamPrefetcher : public Prefetcher
         size_t m_stream_table_size;
         int m_training_window_size;
         int m_training_threshold;
+        int m_prefetch_distance;   // NextLine フォールバックの先読み距離(ライン数)。
+                                   // DRAM レイテンシを隠すため十分先(既定16)から prefetch する。
 
         UInt64 m_effectiveMonitorWindow;
         UInt64 m_effectiveTrainingWindow;

@@ -20,6 +20,7 @@ StreamPrefetcher::StreamPrefetcher(String configName, core_id_t _core_id, UInt32
    , m_stream_table_size     (Sim()->getCfg()->getIntArray("perf_model/" + configName + "/prefetcher/stream/table_size", core_id))
    , m_training_window_size  (Sim()->getCfg()->getIntArray("perf_model/" + configName + "/prefetcher/stream/training_window", core_id))
    , m_training_threshold    (Sim()->getCfg()->getIntArray("perf_model/" + configName + "/prefetcher/stream/training_threshold", core_id))
+   , m_prefetch_distance     (Sim()->getCfg()->getIntArray("perf_model/" + configName + "/prefetcher/stream/prefetch_distance", core_id))
    , m_enable_log            (Sim()->getCfg()->getBoolArray("log/enable_stream_prefetcher_log", core_id))
    , m_pref_target_log(strtol(Sim()->getCfg()->getStringArray("log/vec_pref_target_pc", core_id).c_str(), NULL, 16))
 {
@@ -99,8 +100,11 @@ StreamPrefetcher::getNextAddress(IntPtr current_address, Core::mem_op_t mem_op_t
           AllocateStream(current_address, mem_op_type);
        }
 
-       // テーブルにヒットしなかった場合、NextLine Prefetcherを使用する
-       IntPtr prefetch = current_address + m_cache_block_size;
+       // テーブルにヒットしなかった場合、NextLine Prefetcherを使用する。
+       // prefetch_distance ライン先から degree(既定4)本を prefetch する。近すぎる(+1)と
+       // demand が prefetch 完了前(in-flight)にそのラインへ到達し DRAM レイテンシを待たされる
+       // (overlap-miss 激増→性能3倍悪化)。DRAM レイテンシを隠せる距離(既定16)から出す。
+       IntPtr prefetch = current_address + m_cache_block_size * m_prefetch_distance;
        for (int i = 0; i < 4; i++) {
           IntPtr maskline_prefetch = MaskLineOffset(prefetch);
           MYLOG("nextline: pushing address %08lx", maskline_prefetch);
