@@ -357,6 +357,7 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_l1d_hit", &m_num_vecload_hit);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve", &m_num_vecload_reserve);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve_hit", &m_num_vecload_reserve_hit);
+   registerStatsMetric("rob_timer", core->getId(), "num_vldq_alloc", &m_num_vldq_alloc);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst", &m_num_vecinst);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst_reserve", &m_num_vecinst_reserve);
    // consume-based clear 内部統計 (2026-06-17)
@@ -1151,6 +1152,7 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 
          if (is_vldq_assign(&uop)) {
             --vec_load_queue;
+            ++m_num_vldq_alloc;  // 計装(2026-07-08): VLDQ 実割当回数(McPAT VLDQ 動的電力入力)
             // fprintf(stderr, "vec_load_queue descrease: idx=%ld VLDQ=%ld %d %s\n",
             //          entry->uop->getSequenceNumber(), vec_load_queue, entry->uop->isFirst(),
             //    entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());

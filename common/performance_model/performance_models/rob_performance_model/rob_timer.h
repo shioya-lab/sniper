@@ -477,6 +477,11 @@ private:
                                           // これ1個で判定×実際の混同行列が完成する:
                                           //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
                                           //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
+   size_t m_num_vldq_alloc = 0;  // 計装(2026-07-08): VLDQ(vec_load_queue)を実際に割り当てた回数。
+                                 // dispatch で is_vldq_assign() が真になった uop 数 = --vec_load_queue のイベント数。
+                                 // base(bloom=false=要素単位: 各uop)/rflow(bloom=true=命令単位: firstのみ)/
+                                 // in-order(is_dyn_inorder_vecload で assign スキップ=非計上)を正しく反映。
+                                 // McPAT の VLDQ 動的電力(v_ooo LoadQ の load_instructions)の正確な入力。
    inline void UpdateVecLoadHit (bool is_cache_hit, bool is_reserve) {
       m_num_vecload++;
       m_num_vecload_hit = m_num_vecload_hit + is_cache_hit;
