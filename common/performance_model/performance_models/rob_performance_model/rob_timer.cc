@@ -114,6 +114,9 @@ RobTimer::RobTimer(
       , m_app(Sim()->getCfg()->getString("general/app"))
       , m_pref_target_log(strtol(Sim()->getCfg()->getStringArray("log/vec_pref_target_pc", core->getId()).c_str(), NULL, 16))
       , m_vec_store_inorder (Sim()->getCfg()->getBoolArray("research_option/vec_store_inorder", core->getId()))  // Vector Store 命令のみインオーダで実行する
+      , m_cfg_default_inorder (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/default_inorder", false))  // (2026-07-12) 新機構: 既定in-order+ミス在flight中のみ独立OoO。既定 false
+      , m_inflight_tainted_count (0)
+      , m_cfg_backedge_recency_clear (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_backedge_recency_clear", true))  // (2026-07-13) 後方分岐で trigger table recency 全クリア。aging 撤去に伴い recency reset をこれに一本化。既定 true
       , m_MAX_VECTOR_REG_HISTORY_SIZE(Sim()->getCfg()->getInt("perf_model/core/rob_timer/vec_reg_history_size"))
       , m_BACKWORD_DEP_TABLE_SIZE( Sim()->getCfg()->getInt("perf_model/core/rob_timer/backward_dep_table_size"))
       , m_reserve_nwindow_ordering_counter(0)
@@ -124,7 +127,21 @@ RobTimer::RobTimer(
       , m_mem_access_fp(NULL)
       , m_mem_access_header_written(false)
       , m_enable_vector_trace (Sim()->getCfg()->getBoolArray("log/enable_vector_trace", core->getId()))
+      , m_trigger_table_size(Sim()->getCfg()->hasKey("perf_model/core/rob_timer/trigger_table_size") ? Sim()->getCfg()->getInt("perf_model/core/rob_timer/trigger_table_size") : 8)  // (2026-07-11) Trigger Table 最大エントリ数(config 無ければ既定8)
+      , m_trigger_hash_probe_size(Sim()->getCfg()->hasKey("perf_model/core/rob_timer/trigger_hash_probe_size") ? Sim()->getCfg()->getInt("perf_model/core/rob_timer/trigger_hash_probe_size") : 8)  // (2026-07-11) シャドウ衝突計測用の仮想 direct-mapped サイズ(config 無ければ既定8)
 {
+   // (2026-07-11) Trigger Table 検証カウンタの登録(sim.stats.sqlite3 に per-core で出力)
+   m_trigger_hash_shadow.assign(m_trigger_hash_probe_size, 0);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_table_adds", &m_trigger_table_adds);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_table_evictions", &m_trigger_table_evictions);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_hash_lookups", &m_trigger_hash_lookups);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_hash_collisions", &m_trigger_hash_collisions);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_ignore_set", &m_trigger_ignore_set);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_recency_reset", &m_trigger_recency_reset);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_recency_decay_ticks", &m_trigger_recency_decay_ticks);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_backedge_recency_clears", &m_trigger_backedge_recency_clears);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_suppress_recency_nonzero", &m_trigger_suppress_recency_nonzero);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_suppress_recency_zero", &m_trigger_suppress_recency_zero);
 
    registerStatsMetric("rob_timer", core->getId(), "time_skipped", &time_skipped);
 
@@ -325,6 +342,7 @@ RobTimer::RobTimer(
 
    registerStatsMetric("rob_timer", core->getId(), "vec-ooo-issue",    &vec_ooo_issue_count);
    registerStatsMetric("rob_timer", core->getId(), "scalar-ooo-issue", &scalar_ooo_issue_count);
+   registerStatsMetric("rob_timer", core->getId(), "vec_inorder_lost_ooo", &m_vec_inorder_lost_ooo);  // (2026-07-11) ready だが in-order で潰された vec 命令数(命令単位)
 
    registerStatsMetric("rob_timer", core->getId(), "inst-vec-reserve-count",    &m_inst_vec_reserve_count);
 
@@ -379,6 +397,22 @@ RobTimer::RobTimer(
    m_lowpri_inst_find_mode = false;
 
    m_mem_stats = new MemStatsManager(&now, &enable_rob_timer_log, &rob_start_cycle);
+   // (2026-07-12) 飽和カウンタの公平/不公平ゲート:
+   //   既定(下記を呼ばない)= 対称/公平 (miss+1 / hit-1 / 範囲±4 / 閾値2, クロスオーバー miss率 50%)。
+   //   default_inorder 時のみ、非対称/不公平カウンタを注入する。ヒット優勢でもメモリバウンドな
+   //   gather(例 cc_kron: L1 65%hit だが DRAM ミスが AMAT の 87%)をトリガ化するのが狙い。
+   //   既定 miss+4 / hit-1 / 範囲±8 → クロスオーバー miss率 r*=hit/(miss+hit)=1/5=20%。config で調整可。
+   if (m_cfg_default_inorder) {
+      // config API に getIntDefault は無いので hasKey ? getInt : default で読む(既存 trigger_table_size と同流儀)。
+      auto _cfgIntDef = [](const char *key, int dflt) -> int {
+         return Sim()->getCfg()->hasKey(key) ? (int)Sim()->getCfg()->getInt(key) : dflt;
+      };
+      int ms = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_miss_step", 4);
+      int hs = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_hit_step", 1);
+      int rg = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_range", 8);
+      int th = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_threshold", 2);
+      m_mem_stats->setCounterParams(ms, hs, rg, th);
+   }
 
    m_reg_manager = new RegisterManager (core->getId(), m_vec_reserve_policy);
    // if (isUseNonpriVector (m_vec_reserve_policy)) {
@@ -473,6 +507,39 @@ RobTimer::~RobTimer()
    std::cout << "-----------\n";
    for (auto it = v.begin(); it != v.end(); it++) {
       std::cout << std::hex << (it->second).first << ", " << std::dec << it->first << " : " << (it->second).second << '\n';
+   }
+
+   // (2026-07-11) Trigger Table (ReserveFlow) の最終状態をダンプする。
+   //   cout に人間可読サマリ + 各エントリ、加えて trigger_table.csv に機械可読で出力
+   //   (disambig CSV と同流儀 = rerun.sh の cp で各 sim dir に残る)。
+   std::cout << "-------------------\n";
+   std::cout << "Trigger Table (ReserveFlow) final state\n";
+   std::cout << "-------------------\n";
+   std::cout << "size=" << std::dec << m_regflow_ino_trigger_table.size()
+             << " max=" << m_trigger_table_size
+             << " adds=" << m_trigger_table_adds
+             << " evictions=" << m_trigger_table_evictions
+             << " recency_reset=" << m_trigger_recency_reset
+             << " ignore_set=" << m_trigger_ignore_set
+             << " decay_ticks=" << m_trigger_recency_decay_ticks
+             << " backedge_recency_clears=" << m_trigger_backedge_recency_clears << "\n";
+   {
+      int _tt_i = 0;
+      for (auto it = m_regflow_ino_trigger_table.begin(); it != m_regflow_ino_trigger_table.end(); ++it, ++_tt_i) {
+         std::cout << "TT[" << std::dec << _tt_i << "] PC=0x" << std::hex << it->pc << std::dec
+                   << " ignore=" << (int)it->ignore
+                   << " recency=" << (int)it->recency << "\n";
+      }
+      FILE *tt_fp = std::fopen("trigger_table.csv", "w");
+      if (tt_fp) {
+         std::fprintf(tt_fp, "idx,pc,ignore,recency\n");
+         _tt_i = 0;
+         for (auto it = m_regflow_ino_trigger_table.begin(); it != m_regflow_ino_trigger_table.end(); ++it, ++_tt_i) {
+            std::fprintf(tt_fp, "%d,0x%lx,%d,%d\n",
+                         _tt_i, (unsigned long)it->pc, (int)it->ignore, (int)it->recency);
+         }
+         std::fclose(tt_fp);
+      }
    }
 
    // Vector Dcache Stats を出力する
@@ -652,6 +719,8 @@ void RobTimer::RobEntry::init(DynamicMicroOp *_uop, UInt64 sequenceNumber)
 
    kanata_registered = false;
    front_stall_now = false;
+   lost_ooo_counted = false;
+   tainted = false;
 }
 
 void RobTimer::RobEntry::free()
@@ -2281,6 +2350,8 @@ SubsecondTime RobTimer::doIssue()
             if (uop->getMicroOp()->isVector() && dyn_vector_inorder && vector_someone_cant_be_issued) {
                // vector_someone_cant_be_issuedが立っていると、スカラ命令によってベクトル命令の発行は禁止される
                // ベクトル命令は発行してはならない
+               // (2026-07-11) canIssue==true(ready+資源空き)なのに in-order で潰された = lost OoO
+               if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) { m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true; }
                canIssue = false;
             }
             if (uop->getMicroOp()->isVecStore() &&
@@ -2292,6 +2363,8 @@ SubsecondTime RobTimer::doIssue()
       } else if (uop->getMicroOp()->isVector() && dyn_vector_inorder && vector_someone_cant_be_issued) {
          // vector_someone_cant_be_issuedが立っていると、スカラ命令によってベクトル命令の発行は禁止される
          // ベクトル命令は発行してはならない
+         // (2026-07-11) canIssue==true(ready+資源空き)なのに in-order で潰された = lost OoO
+         if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) { m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true; }
          KANATA_PRINTF ("L\t%ld\t%d\t%s\n", entry->global_sequence_id, 2, "Vector inorder, wait");
          m_kanata_generated_in_this_region = true;
          canIssue = false;
@@ -2669,6 +2742,10 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
 
       if (entry->uop->isLast()) {
          m_num_in_rob_head--;
+      }
+
+      if (m_cfg_default_inorder && entry->tainted) {  // (2026-07-12) commit で in-flight tainted count を戻す
+         m_inflight_tainted_count--;
       }
 
       entry->free();

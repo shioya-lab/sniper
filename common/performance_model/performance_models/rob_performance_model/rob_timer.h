@@ -86,6 +86,9 @@ private:
          size_t phy_reg_index;    // Physical Register allocated index
 
          bool front_stall_now;
+
+         bool lost_ooo_counted;  // (2026-07-11) lost-OoO(ready だが in-order 制約で潰された)を命令単位で1回だけ数えるためのフラグ
+         bool tainted;           // (2026-07-12) default_inorder 用: この命令が「ミス本人 or ミスの子孫」か。dispatch で決定、in-flight tainted count に加算。
    };
 
    const uint64_t dispatchWidth;
@@ -546,6 +549,9 @@ private:
    const UInt64 m_pref_target_log;
 
    const bool m_vec_store_inorder;
+   const bool m_cfg_default_inorder;  // (2026-07-12) 新機構: 既定 in-order、ミス在flight中のみ独立命令を OoO(MLP-aware)。既定 false=現行(既定 OoO)。
+   int m_inflight_tainted_count;          // (2026-07-12) in-flight の「ミス本人 or 子孫」命令数。dispatch で tainted を +1、commit で -1。>0 なら「ミスが宙に浮いている」。
+   const bool m_cfg_backedge_recency_clear;  // (2026-07-13) 後方分岐(loop back-edge)で trigger table の recency を全クリア。aging 撤去に伴い recency reset をこれに一本化(発火で MAX→back-edge で 0=現在の反復内で発火済み)。既定 true。
 
    bool m_show_rob;
 
@@ -598,13 +604,36 @@ private:
    const bool m_enable_vector_trace;
 
   // ReserveFlow: キャッシュミスベクトルロード命令のPCテーブル（FIFO）
+  static const UInt8 RECENCY_MAX = 7;  // 3-bit decay(aging)counter の初期値(reset-on-use)
   struct regflow_trigger_entry_t {
      UInt64 pc;
      bool ignore;
-     bool hit_history;
-     bool inorder_ok;   // item C (2026-07-07): hit 優勢 load 自身を in-order 実行してよい印。ignore で無効化可。
-  };
-  std::deque<regflow_trigger_entry_t> m_regflow_ino_trigger_table;  // 最大8エントリ。ignore=true の場合は無視フラグが立っている
+     UInt8 recency;     // (2026-07-11) 最近性 aging counter(0..RECENCY_MAX)。ベクトル命令(uop->last)デコード毎に -1、発火時 RECENCY_MAX に reset。>0 の間「最近実行」= 祖先無効化(ignore)の対象。
+  };  // (2026-07-12) item-C machinery 撤去に伴い inorder_ok / anc_suppressed フィールドを削除
+  std::deque<regflow_trigger_entry_t> m_regflow_ino_trigger_table;  // ignore=true の場合は無視フラグが立っている
+  const UInt64 m_trigger_table_size;  // (2026-07-11) Trigger Table 最大エントリ数(config: trigger_table_size, 既定8)。満杯で FIFO evict。
+
+  // (2026-07-11) Trigger Table 検証用インスツルメンテーション(sim.stats へ出力)。
+  //   ハッシュ表化する前に、現 deque のまま ①サイズ十分性(FIFO eviction) ②仮想 direct-mapped
+  //   (size=m_trigger_hash_probe_size)の衝突率 ③recency/ignore 動作 を bfs_urand 等で実測する。
+  const UInt64 m_trigger_hash_probe_size;        // シャドウ直接マップ表サイズ(衝突計測用, config 可変)
+  std::vector<UInt64> m_trigger_hash_shadow;     // index=hash(pc)%N -> 最後に見た PC(0=空)
+  UInt64 m_trigger_table_adds = 0;               // 新規エントリ push 総数
+  UInt64 m_trigger_table_evictions = 0;          // FIFO 満杯による pop_front 総数(=deque サイズ不足の指標)
+  UInt64 m_trigger_hash_lookups = 0;             // シャドウ表 index 参照回数(=install 回数)
+  UInt64 m_trigger_hash_collisions = 0;          // 別 PC が同 index を占有していた回数(=size N の衝突)
+  UInt64 m_trigger_ignore_set = 0;               // ignore=true をセットした総数(ハザード+祖先)
+  UInt64 m_trigger_recency_reset = 0;            // recency を MAX に reset した回数(=発火)
+  UInt64 m_trigger_recency_decay_ticks = 0;      // recency 全体 -1 を打った回数(=ベクトル命令数)
+  UInt64 m_trigger_backedge_recency_clears = 0;  // (2026-07-12) backedge-recency-clear: 後方分岐で recency 全クリアした回数
+  UInt64 m_trigger_suppress_recency_nonzero = 0; // 祖先抑制判定で recency>0(=抑制した)候補数
+  UInt64 m_trigger_suppress_recency_zero = 0;    // 祖先抑制判定で recency==0(=decay で抑制せず)候補数
+  void probeTriggerHashShadow(UInt64 pc);        // install 時にシャドウ表で衝突を計測
+
+  // (2026-07-11) false in-order 計装: in-order 化した vec 命令のうち「全オペランド ready で
+  //   OoO なら発行できたのに、RS 先頭でない(古い命令が発行不可)ため in-order で潰された」数。
+  //   命令単位(First uop)・1命令1回(RobEntry.lost_ooo_counted で重複防止)。分母は num_vecinst_reserve。
+  UInt64 m_vec_inorder_lost_ooo = 0;
 
    // VecReserveHitFlow: キャッシュヒット率に応じたトリガと逆依存テーブル
    const size_t m_PAROOO2_TRIGGER_TABLE_SIZE = 8;
