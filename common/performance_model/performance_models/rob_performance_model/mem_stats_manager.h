@@ -22,6 +22,15 @@ private:
 
     std::size_t m_max_capacity = Sim()->getCfg()->getInt("perf_model/core/rob_timer/miss_stats_size");
 
+    // (2026-07-12) 飽和カウンタのパラメータ。既定=対称/公平(miss+1 / hit-1 / 範囲±4 / 閾値2)
+    //   = 従来動作(クロスオーバー miss率 50%)。RobTimer が default_inorder 時のみ
+    //   非対称値(miss+4 / hit-1 / 範囲±8)を setCounterParams で注入する。
+    //   非対称のクロスオーバー miss率 r* = hit_step/(miss_step+hit_step)。miss+4/hit-1 なら 20%。
+    SInt8 m_sat_miss_step  = 1;
+    SInt8 m_sat_hit_step   = 1;
+    SInt8 m_sat_cmax       = 4;   // 上限(下限は -m_sat_cmax)
+    SInt8 m_sat_threshold  = 2;
+
     // struct MemStats {
     //     std::deque<UInt64> latencies; // 過去の遅延を記録するデータ構造
     // };
@@ -59,6 +68,15 @@ public:
         }
     }
 
+    // (2026-07-12) 飽和カウンタのパラメータを注入(RobTimer が default_inorder 時のみ呼ぶ)。
+    //   呼ばなければ既定(1/1/4/2 = 対称・公平)のまま。
+    void setCounterParams(int miss_step, int hit_step, int cmax, int threshold) {
+        m_sat_miss_step = (SInt8)miss_step;
+        m_sat_hit_step  = (SInt8)hit_step;
+        m_sat_cmax      = (SInt8)cmax;
+        m_sat_threshold = (SInt8)threshold;
+    }
+
     void Remove (UInt64 pc) {
         std::size_t hash = hashPC(pc);
         m_mem_stats.erase(hash);
@@ -86,24 +104,37 @@ public:
 
         bool hit = is_hit;
         bool updated = false;
-        SInt8 THRESHOLD = 2;
-        SInt8 THRESHOLD_MAX = 4;
-        if (hit) {
-            if (stats.scounter != -THRESHOLD_MAX) {
-                if (stats.scounter == -THRESHOLD + 1) {
-                    updated = true;
+        SInt8 THRESHOLD = m_sat_threshold;
+        SInt8 THRESHOLD_MAX = m_sat_cmax;
+        if (m_sat_miss_step == 1 && m_sat_hit_step == 1) {
+            // 対称(既定・公平, クロスオーバー miss率 50%): 従来アルゴリズムをビット同一で維持。
+            if (hit) {
+                if (stats.scounter != -THRESHOLD_MAX) {
+                    if (stats.scounter == -THRESHOLD + 1) {
+                        updated = true;
+                    }
+                    stats.scounter--;
                 }
-                stats.scounter--;
+            } else {
+                if (stats.scounter != THRESHOLD_MAX) {
+                    if (stats.scounter == THRESHOLD - 1) {
+                        updated = true;
+                    }
+                    stats.scounter++;
+                }
             }
         } else {
-            if (stats.scounter != THRESHOLD_MAX) {
-                if (stats.scounter == THRESHOLD - 1) {
-                    updated = true;
-                }
-                stats.scounter++;
-            }
+            // 非対称(default_inorder 時・不公平): miss=+m_sat_miss_step / hit=-m_sat_hit_step。
+            //   step が閾値を跨いで飛ぶため、miss 分類(>=THRESHOLD)の反転を before/after で検出する。
+            //   クロスオーバー miss率 r* = hit_step/(miss_step+hit_step)。miss+4/hit-1 で 20%。
+            SInt8 before = stats.scounter;
+            int nv = (int)before + (hit ? -(int)m_sat_hit_step : +(int)m_sat_miss_step);
+            if (nv >  THRESHOLD_MAX) nv =  THRESHOLD_MAX;
+            if (nv < -THRESHOLD_MAX) nv = -THRESHOLD_MAX;
+            stats.scounter = (SInt8)nv;
+            updated = ((before >= THRESHOLD) != (stats.scounter >= THRESHOLD));
         }
-        miss = stats.scounter >= THRESHOLD; // Saturation Counterが2以上の場合はキャッシュ・ヒット率が低と判定
+        miss = stats.scounter >= THRESHOLD; // Saturation Counterが閾値以上でキャッシュ・ヒット率が低と判定
         return updated;
     }
 
