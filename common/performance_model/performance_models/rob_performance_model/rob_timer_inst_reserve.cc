@@ -160,8 +160,13 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
   if (entry->uop->getMicroOp()->isVecLoad() && entry->uop->isLast()) {
     UInt64 pc = entry->uop->getMicroOp()->getInstruction()->getAddress();
     SInt8 counter = m_mem_stats->getSaturationCounter(pc);
+    // (2026-07-13) trigger table メンバシップのヒステリシス(config gated, 既定 false):
+    //   閾値を跨ぐだけ(±2)で振動する bimodal load が add/hit-removal を反復して table を churn
+    //   する(pr_web: adds/removals ~1626)のを防ぐため、有効時は add/miss検出/hit-removal を
+    //   飽和端 ±4 に広げる。steady load は元々 ±4 に張り付くので挙動ほぼ不変、閾値跨ぎの振動のみ抑制。
+    SInt8 miss_thr = m_cfg_trigger_hyst ? (SInt8)4 : m_MISS_RATE_THRESHOLD;
     // Saturation Counterが閾値以上の場合はキャッシュミスと判定
-    if (counter >= m_MISS_RATE_THRESHOLD) {
+    if (counter >= miss_thr) {
       RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: High miss-rate detected at PC=%08lx(SeqID=%ld) (counter=%d, threshold=%d)\n",
               now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter, m_MISS_RATE_THRESHOLD);
 
@@ -200,7 +205,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     }
     // (2026-07-12) item-C hit block(counter<=-threshold で inorder_ok=true にする経路)を撤去。
 
-    if (counter >= m_MISS_RATE_THRESHOLD &&
+    if (counter >= miss_thr &&
         std::none_of(m_regflow_ino_trigger_table.begin(),
                      m_regflow_ino_trigger_table.end(),
                      [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; })) {
@@ -229,15 +234,40 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     //   一過性のミスバースト(例: HPCG 0x1cf4c は 99% ヒットだが 13連続コールドミスで一時的に
     //   飽和カウンタが閾値超え → 登録)で誤登録された規則ストリーム/低ミス load を、ヒット定常に
     //   戻ったら降格する。従来は FIFO evict しか除去経路が無く、誤登録が永続していた。
-    if (m_cfg_trigger_hit_removal && counter <= -m_MISS_RATE_THRESHOLD) {
+    if (m_cfg_trigger_hit_removal && counter <= -(SInt8)m_cfg_hit_removal_threshold) {
       auto rm = std::find_if(m_regflow_ino_trigger_table.begin(),
                              m_regflow_ino_trigger_table.end(),
                              [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; });
       if (rm != m_regflow_ino_trigger_table.end()) {
-        m_regflow_ino_trigger_table.erase(rm);
-        m_trigger_table_hit_removals++;
-        RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Hit-demotion, removing PC=%08lx (counter=%d <= -%d)\n",
-                now.getCycleCount(), pc, counter, (int)m_MISS_RATE_THRESHOLD);
+        // (2026-07-13) ignore-aware hit-removal(config gated, 既定 false):
+        //   Level A: ignore 中(=上流トリガとして gather に無効化された vle。index 計算を OoO に
+        //     保つための抑制状態)のエントリは hit-removal しない。churn で ignore が剥がれ index
+        //     計算が in-order 化する pr/sssp 劣化を防ぐ。
+        //   Level B2: 削除するエントリが gather(flagged vreg を消費=上流 vle の出力に依存)なら、
+        //     それが ignore した近傍(recency>0=同一反復で発火した)vle の ignore を解除する。gather が
+        //     去った後も stale な抑制が残らないよう、recency で紐付けて局所解除(back-edge 一括解除の
+        //     B1 は毎反復先頭で抑制が飛ぶので不採用)。
+        if (m_cfg_trigger_hit_removal_ignore_aware && rm->ignore) {
+          // Level A: 抑制中は保持(削除しない)
+        } else {
+          if (m_cfg_trigger_hit_removal_ignore_aware) {
+            // Level B''(recency ゲート撤去): 任意の hit-removal 時に、ignore=true のエントリを un-ignore。
+            //   旧 B'(recency>0 && ignore)はバグだった: ignore を立てられたエントリは以後 trigger 発火
+            //   しないため recency がセットされず、back-edge で recency=0 に張り付く。その結果 recency>0 &&
+            //   ignore が(同一反復の狭い窓以外)成立せず、ignore-clear が一度も発火していなかった。
+            //   ignore の解除が目的なので recency ゲートを外し ignore だけで消す。
+            for (auto &e : m_regflow_ino_trigger_table) {
+              if (e.pc != pc && e.ignore) {
+                e.ignore = false;
+                m_trigger_ignore_cleared_on_gather_removal++;
+              }
+            }
+          }
+          m_regflow_ino_trigger_table.erase(rm);
+          m_trigger_table_hit_removals++;
+          RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Hit-demotion, removing PC=%08lx (counter=%d <= -%d)\n",
+                  now.getCycleCount(), pc, counter, (int)m_MISS_RATE_THRESHOLD);
+        }
       }
     }
   }

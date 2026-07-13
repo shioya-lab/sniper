@@ -118,6 +118,10 @@ RobTimer::RobTimer(
       , m_inflight_tainted_count (0)
       , m_cfg_backedge_recency_clear (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_backedge_recency_clear", true))  // (2026-07-13) 後方分岐で trigger table recency 全クリア。aging 撤去に伴い recency reset をこれに一本化。既定 true
       , m_cfg_trigger_hit_removal (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal", true))  // (2026-07-13) ヒット転化(飽和カウンタ<= -threshold)した PC を trigger table から降格削除。バースト誤登録の永続化を断つ本来の設計意図。検証で BASE 越え維持(HPCG 0.85→1.00, pr_web は微減だが BASE 超)確認済 → 既定 true。
+      , m_cfg_trigger_hit_removal_ignore_aware (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal_ignore_aware", true))  // (2026-07-14) hit-removal ignore対応(A:ignore中は非削除, B'':hit-removal時にignoreエントリをun-ignore=recencyゲート撤去のバグ修正込み)。AB2 として既定 true 採用。sssp/cc の churn を解消。
+      , m_cfg_trigger_hyst (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hyst", false))  // (2026-07-13) trigger table メンバシップのヒステリシス(add/hit-removal を ±4 に)。bimodal churn 抑制。実験用・既定false。
+      , m_cfg_hit_removal_threshold (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/reserveflow_hit_removal_threshold") ? (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/reserveflow_hit_removal_threshold") : (int)m_MISS_RATE_THRESHOLD)  // (2026-07-13) removal 側ヒステリシス閾値(counter<=-this で削除)。既定2。
+      , m_cfg_trigger_l1_only (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_l1_only", false))  // (2026-07-14) 飽和カウンタ hit 判定を L1 のみに(L2 hit=miss扱い)。既定 false。
       , m_MAX_VECTOR_REG_HISTORY_SIZE(Sim()->getCfg()->getInt("perf_model/core/rob_timer/vec_reg_history_size"))
       , m_BACKWORD_DEP_TABLE_SIZE( Sim()->getCfg()->getInt("perf_model/core/rob_timer/backward_dep_table_size"))
       , m_reserve_nwindow_ordering_counter(0)
@@ -136,6 +140,7 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_adds", &m_trigger_table_adds);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_evictions", &m_trigger_table_evictions);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_hit_removals", &m_trigger_table_hit_removals);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_ignore_cleared_on_gather_removal", &m_trigger_ignore_cleared_on_gather_removal);
    registerStatsMetric("rob_timer", core->getId(), "trigger_hash_lookups", &m_trigger_hash_lookups);
    registerStatsMetric("rob_timer", core->getId(), "trigger_hash_collisions", &m_trigger_hash_collisions);
    registerStatsMetric("rob_timer", core->getId(), "trigger_ignore_set", &m_trigger_ignore_set);
@@ -414,6 +419,12 @@ RobTimer::RobTimer(
       int rg = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_range", 8);
       int th = _cfgIntDef("perf_model/core/rob_timer/saturation_counter_threshold", 2);
       m_mem_stats->setCounterParams(ms, hs, rg, th);
+   } else if (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/reserveflow_sat_range")) {
+      // (2026-07-13) RFLOW でも counter range を拡張(対称 miss+1/hit-1 は維持、閾値2)。
+      //   removal 側ヒステリシス(reserveflow_hit_removal_threshold)を ±4 より深く振るために counter の
+      //   飽和端を広げる。bimodal load(pr_web 0x15b94)を「定着した trigger は容易に削除しない」化する実験。
+      int rg = (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/reserveflow_sat_range");
+      m_mem_stats->setCounterParams(1, 1, rg, (int)m_MISS_RATE_THRESHOLD);
    }
 
    m_reg_manager = new RegisterManager (core->getId(), m_vec_reserve_policy);
@@ -1895,9 +1906,10 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
             // L1/L2 ヒットを Hit、L3/DRAM を Miss とする(L2 まで OoO で隠せる想定)。
             last_uop->setCacheHitWithinL2And (
                 res.hit_where == HitWhere::where_t::L1_OWN ||
-                res.hit_where == HitWhere::where_t::L2_OWN ||
                 res.hit_where == HitWhere::where_t::L1_SIBLING ||
-                res.hit_where == HitWhere::where_t::L2_SIBLING);
+                (!m_cfg_trigger_l1_only &&  // (2026-07-14) L1-only 時は L2 hit を miss 扱い
+                 (res.hit_where == HitWhere::where_t::L2_OWN ||
+                  res.hit_where == HitWhere::where_t::L2_SIBLING)));
 
             if (uop.isLast()) {
                ROB_DEBUG_PRINTF ("uop_max_latency: last pc = %08lx, uop_idx=%ld, max_latency=%ld\n",
