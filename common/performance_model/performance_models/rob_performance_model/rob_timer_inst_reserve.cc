@@ -223,6 +223,23 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
                 now.getCycleCount(), it->pc, it->ignore, (int)it->recency);
       }
     }
+
+    // (2026-07-13) hit-based demotion(既定 true): PC がヒット優勢(counter <= -threshold)に
+    //   転じたら trigger table から削除する。これが本来の設計意図。
+    //   一過性のミスバースト(例: HPCG 0x1cf4c は 99% ヒットだが 13連続コールドミスで一時的に
+    //   飽和カウンタが閾値超え → 登録)で誤登録された規則ストリーム/低ミス load を、ヒット定常に
+    //   戻ったら降格する。従来は FIFO evict しか除去経路が無く、誤登録が永続していた。
+    if (m_cfg_trigger_hit_removal && counter <= -m_MISS_RATE_THRESHOLD) {
+      auto rm = std::find_if(m_regflow_ino_trigger_table.begin(),
+                             m_regflow_ino_trigger_table.end(),
+                             [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; });
+      if (rm != m_regflow_ino_trigger_table.end()) {
+        m_regflow_ino_trigger_table.erase(rm);
+        m_trigger_table_hit_removals++;
+        RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Hit-demotion, removing PC=%08lx (counter=%d <= -%d)\n",
+                now.getCycleCount(), pc, counter, (int)m_MISS_RATE_THRESHOLD);
+      }
+    }
   }
 
   // ReserveFlow: テーブルに含まれるPCの命令が発見された場合、レジスタフラグを設定（OoO実行の条件開始）

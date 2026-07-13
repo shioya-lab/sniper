@@ -552,6 +552,7 @@ private:
    const bool m_cfg_default_inorder;  // (2026-07-12) 新機構: 既定 in-order、ミス在flight中のみ独立命令を OoO(MLP-aware)。既定 false=現行(既定 OoO)。
    int m_inflight_tainted_count;          // (2026-07-12) in-flight の「ミス本人 or 子孫」命令数。dispatch で tainted を +1、commit で -1。>0 なら「ミスが宙に浮いている」。
    const bool m_cfg_backedge_recency_clear;  // (2026-07-13) 後方分岐(loop back-edge)で trigger table の recency を全クリア。aging 撤去に伴い recency reset をこれに一本化(発火で MAX→back-edge で 0=現在の反復内で発火済み)。既定 true。
+   const bool m_cfg_trigger_hit_removal;  // (2026-07-13) vec load の飽和カウンタがヒット優勢(<= -threshold)に転じたら trigger table から降格削除。バースト誤登録の永続化を防ぐ本来の設計意図。既定 true(config reserveflow_trigger_hit_removal=false で無効化可)。
 
    bool m_show_rob;
 
@@ -620,6 +621,7 @@ private:
   std::vector<UInt64> m_trigger_hash_shadow;     // index=hash(pc)%N -> 最後に見た PC(0=空)
   UInt64 m_trigger_table_adds = 0;               // 新規エントリ push 総数
   UInt64 m_trigger_table_evictions = 0;          // FIFO 満杯による pop_front 総数(=deque サイズ不足の指標)
+  UInt64 m_trigger_table_hit_removals = 0;       // (2026-07-13) ヒット転化(counter<=-threshold)による降格削除の総数
   UInt64 m_trigger_hash_lookups = 0;             // シャドウ表 index 参照回数(=install 回数)
   UInt64 m_trigger_hash_collisions = 0;          // 別 PC が同 index を占有していた回数(=size N の衝突)
   UInt64 m_trigger_ignore_set = 0;               // ignore=true をセットした総数(ハザード+祖先)

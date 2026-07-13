@@ -117,6 +117,7 @@ RobTimer::RobTimer(
       , m_cfg_default_inorder (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/default_inorder", false))  // (2026-07-12) 新機構: 既定in-order+ミス在flight中のみ独立OoO。既定 false
       , m_inflight_tainted_count (0)
       , m_cfg_backedge_recency_clear (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_backedge_recency_clear", true))  // (2026-07-13) 後方分岐で trigger table recency 全クリア。aging 撤去に伴い recency reset をこれに一本化。既定 true
+      , m_cfg_trigger_hit_removal (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal", true))  // (2026-07-13) ヒット転化(飽和カウンタ<= -threshold)した PC を trigger table から降格削除。バースト誤登録の永続化を断つ本来の設計意図。検証で BASE 越え維持(HPCG 0.85→1.00, pr_web は微減だが BASE 超)確認済 → 既定 true。
       , m_MAX_VECTOR_REG_HISTORY_SIZE(Sim()->getCfg()->getInt("perf_model/core/rob_timer/vec_reg_history_size"))
       , m_BACKWORD_DEP_TABLE_SIZE( Sim()->getCfg()->getInt("perf_model/core/rob_timer/backward_dep_table_size"))
       , m_reserve_nwindow_ordering_counter(0)
@@ -134,6 +135,7 @@ RobTimer::RobTimer(
    m_trigger_hash_shadow.assign(m_trigger_hash_probe_size, 0);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_adds", &m_trigger_table_adds);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_evictions", &m_trigger_table_evictions);
+   registerStatsMetric("rob_timer", core->getId(), "trigger_table_hit_removals", &m_trigger_table_hit_removals);
    registerStatsMetric("rob_timer", core->getId(), "trigger_hash_lookups", &m_trigger_hash_lookups);
    registerStatsMetric("rob_timer", core->getId(), "trigger_hash_collisions", &m_trigger_hash_collisions);
    registerStatsMetric("rob_timer", core->getId(), "trigger_ignore_set", &m_trigger_ignore_set);
