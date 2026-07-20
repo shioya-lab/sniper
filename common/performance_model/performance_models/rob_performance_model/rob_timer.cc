@@ -3233,7 +3233,10 @@ void RobTimer::printRob(bool is_output, bool enable_check)
       }
    }
 
-   if (enable_check &&
+   // vector_inorder (ReOVE) はベクトルリネームを持たず RegisterManager 側で確保を
+   // バイパスするため、ROB から再構成した確保数と突き合わせる不変条件は成立しない
+   // (常に 32 のまま)。リネームが有効なときだけ検査する。
+   if (enable_check && !vector_inorder &&
        (vecreg_normal_alloc_count + 32 + vecreg_lowpri_alloc_count != m_reg_manager->getAllocVectorRegister())) {
       printRob(true, false);
       LOG_ASSERT_ERROR (false, "Cycle = %ld\nVec register count failed.\n"

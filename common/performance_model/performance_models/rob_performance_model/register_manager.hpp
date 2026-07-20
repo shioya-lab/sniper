@@ -37,6 +37,7 @@ class RegisterManager
 
    bool   m_enable_rob_timer_log;
    UInt64 m_rob_start_cycle;
+   bool   m_vector_inorder;   // ReOVE: ベクトルリネーム無し (物理レジスタを確保しない)
 
   public:
 
@@ -92,6 +93,17 @@ class RegisterManager
       m_enable_rob_timer_log = Sim()->getCfg()->getBoolArray("log/enable_rob_timer_log", core_id);
       m_rob_start_cycle      = Sim()->getCfg()->getIntArray("log/rob_debug_start_cycle", core_id);
 
+      // ReOVE (in-order ベクトルエンジン) はベクトルリネームを持たない。
+      // vector_inorder=true のときはベクトル物理レジスタの確保/解放自体をバイパスする。
+      // これを入れないと m_phy_registers[VectorRegister] の初期値 32 (= アーキテクチャ
+      // レジスタ 32 本が常時マップされている分) が max と等しくなる vec_physical_registers=32
+      // で全割当が AllocFull になり、構造的にデッドロックする (ReOVE 本来の動作点が
+      // シミュレートできない)。面積モデル側 (runeval_config.py e_elem['REOVE'] の
+      // Vector Rename=[] / Vector RF=v_ino) は元々リネーム無しを前提にしており、
+      // ここでの bypass によって timing と面積の前提が一致する。
+      m_vector_inorder = Sim()->getCfg()->hasKey("perf_model/core/rob_timer/vector_inorder")
+                       ? Sim()->getCfg()->getBoolArray("perf_model/core/rob_timer/vector_inorder", core_id)
+                       : false;
    }
 
    ~RegisterManager () {
@@ -132,6 +144,10 @@ class RegisterManager
    }
 
    AllocResult_t AllocateVectorRegister (DynamicMicroOp *uop) {
+     if (m_vector_inorder) {
+       // リネーム無し: アーキテクチャレジスタを直接使うので物理レジスタは消費しない
+       return AllocResult_t::AllocSuccess;
+     }
      if (m_vec_reserve_policy == VecReserveParOOO ||
          m_vec_reserve_policy == VecReserveNWindow ||
          m_vec_reserve_policy == VecReserveFlow ||
@@ -235,6 +251,10 @@ class RegisterManager
    // False: 成功
    // ------------------
    bool ReleaseVectorRegister (DynamicMicroOp *uop) {
+      if (m_vector_inorder) {
+         // AllocateVectorRegister で確保していないので解放もしない
+         return false;
+      }
       if (m_vec_reserve_policy != vec_reserve_policy_t::VecReserveNone) {
          // 優先度付き予約手法の場合
          if (uop->isUseNormalRegisterGroup()) {
