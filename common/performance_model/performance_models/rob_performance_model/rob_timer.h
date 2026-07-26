@@ -20,6 +20,7 @@
 #include <list>
 #include <set>
 #include <map>
+#include <unordered_set>
 #include <vector>
 #include <string>
 
@@ -481,6 +482,11 @@ private:
                                           //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
                                           //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
    size_t m_num_vldq_alloc = 0;  // 計装(2026-07-08): VLDQ(vec_load_queue)を実際に割り当てた回数。
+   // (2026-07-20) VLDQ リーク検出。is_vldq_assign(first uop)と is_vldq_release(last uop)が
+   //   非対称になると VLDQ が枯渇して dispatch デッドロックする(既知: pr_road 等)。selective-inorder の
+   //   taint 判定は全 uop で評価されるため、命令途中でカウンタが閾値を跨ぐと判定がブレうる。
+   //   alloc == release なら リーク無し。ROI 終了時に差があればリーク。
+   // (2026-07-20) VLDQ リーク犯人特定用: PC 別に assign/release 回数を数え、差が出た PC を dump する。
                                  // dispatch で is_vldq_assign() が真になった uop 数 = --vec_load_queue のイベント数。
                                  // base(bloom=false=要素単位: 各uop)/rflow(bloom=true=命令単位: firstのみ)/
                                  // in-order(is_dyn_inorder_vecload で assign スキップ=非計上)を正しく反映。
@@ -550,13 +556,82 @@ private:
 
    const bool m_vec_store_inorder;
    const bool m_cfg_default_inorder;  // (2026-07-12) 新機構: 既定 in-order、ミス在flight中のみ独立命令を OoO(MLP-aware)。既定 false=現行(既定 OoO)。
+   const std::unordered_set<UInt64> m_dino_ooo_exempt_pcs;  // (2026-07-23) 上界測定: この PC は常時 OoO(in-order 化免除)。
    int m_inflight_tainted_count;          // (2026-07-12) in-flight の「ミス本人 or 子孫」命令数。dispatch で tainted を +1、commit で -1。>0 なら「ミスが宙に浮いている」。
+   const int  m_portbusy_occ;   // 1 uop の vec-mem ポート占有cyc = min(vlen/dlen, cacheline*8/dlen)
+   // (2026-07-19) selective-inorder 機構(利用率版の精密化): 「ポートの連続空き(前回 vec-mem 発行からの gap)が
+   //   idle 閾値超」かつ「その vec load が ready なのに InO 制約で blocked 閾値以上発行できなかった(now-ready)」
+   //   を満たす load PC を学習し OoO 化。ready-blocked 条件で、axpy の「自分が TLB walk 中でポートが空く
+   //   (=埋める ready な独立ロード無し=ready 遅い)」ケースを除外する。PC 別 +1/−1。
+   const int  m_dino_idle_thresh;           // ポート idle gap 閾値(cyc)。既定 6
+   const int  m_dino_blocked_thresh;        // ready-but-InO-blocked 継続閾値(cyc)。既定 6
+   const int  m_dino_add_thresh;            // カウンタがこの値以上で taint。既定 2
+   const int  m_dino_counter_max;           // 飽和上限。既定 7
+   // (2026-07-20) selective-inorder の PC 表を有限ハードウェア構造としてモデル化する。
+   //   従来は無制限 unordered_map = 「PC 毎に専用カウンタを無限個持てる」実装不可能な前提だった。
+   //   ReserveFlow の trigger table(既定8エントリ+FIFO evict)と同格に揃えないと比較が不公平。
+   //   config selective-inorder_table_size: 既定 8。**0 を指定すると無制限**(従来動作=性能の上界測定用)。
+   //   置換は ReserveFlow 同様 FIFO(pop_front)。evict されたエントリの学習値は失われる。
+   struct dino_entry_t {
+      UInt64 pc;
+      int    counter;   // 飽和カウンタ(0..m_dino_counter_max)。add_thresh 以上で taint。
+   };
+   std::deque<dino_entry_t> m_dino_table;
+   const UInt64 m_dino_table_size;           // 最大エントリ数(0=無制限)
+   UInt64 m_dino_table_adds;                 // 統計: 新規エントリ push 総数
+   UInt64 m_dino_table_evictions;            // 統計: FIFO 満杯による pop_front 総数(=容量不足の指標)
+   UInt64 m_dino_table_evict_armed;          // 統計: taint 到達済み(counter>=add_thresh)のまま evict された数(=学習の取りこぼし)
+   UInt64 m_dino_ooo_adds;
+   // (2026-07-22) キャッシュミス飽和メトリックを使うか。既定 true(従来)。
+   //   false にすると trigger の登録条件が「ポートの空き & ready-but-blocked」だけになる。
+   //   gate する箇所は 3 つ: ①taint 記帳(in-flight count) ②trigger table 登録/ignore
+   //   ③hit-removal。当初 ①だけを切って「ミス飽和を消した」と誤認した経緯があるため、
+   //   1 フラグで全経路を制御する(config: default_inorder_miss_trigger)。
+   const bool m_cfg_dino_miss_trigger;
+   // (2026-07-22) ベクトル演算も「ready & ポート空き」で trigger 学習する。既定 false。
+   const bool m_cfg_dino_arith;
+   const int  m_vecarith_occ;   // 演算1命令のパイプ占有 cyc = vlen/dlen
+   // (2026-07-22) trigger 登録の由来を PC 別に切り分ける計装。
+   //   add_by_miss = ①ミス飽和のみで登録 / add_by_dino = ⑤ポート空きが関与して登録 /
+   //   hit_rm = hit-removal で削除。vluxei が⑤で登録され①のhit-removalで消されているかを見る。
+   std::unordered_map<UInt64,UInt64> m_dbg_add_by_miss;
+   std::unordered_map<UInt64,UInt64> m_dbg_add_by_dino;
+   std::unordered_map<UInt64,UInt64> m_dbg_hit_rm;
+   std::unordered_map<UInt64,UInt64> m_dbg_fire;     // trigger として発火(フラグを撒いた)回数
+   std::unordered_map<UInt64,UInt64> m_dbg_ignored;  // ignore を立てられた(=被無効化)回数
+   // (2026-07-21) ベクトル演算命令にも選択的 OoO 化を適用する。既定 false(従来=ロードのみ)。
+   int getDinoScore(UInt64 pc){
+      for (auto &e : m_dino_table) if (e.pc == pc) return e.counter;
+      return 0;   // 未登録(または evict 済み)= 学習値ゼロ扱い
+   }
+   void bumpDinoScore(UInt64 pc,int d){
+      for (auto &e : m_dino_table) {
+         if (e.pc == pc) {
+            e.counter += d;
+            if (e.counter >  m_dino_counter_max) e.counter =  m_dino_counter_max;
+            if (e.counter < -m_dino_counter_max) e.counter = -m_dino_counter_max;
+            return;
+         }
+      }
+      // 未登録 PC: 新規エントリを確保する。満杯なら FIFO で最古を追い出す。
+      if (m_dino_table_size != 0 && m_dino_table.size() >= m_dino_table_size) {
+         if (m_dino_table.front().counter >= m_dino_add_thresh) m_dino_table_evict_armed++;
+         m_dino_table.pop_front();
+         m_dino_table_evictions++;
+      }
+      int c = d;
+      if (c >  m_dino_counter_max) c =  m_dino_counter_max;
+      if (c < -m_dino_counter_max) c = -m_dino_counter_max;
+      m_dino_table.push_back({pc, c});
+      m_dino_table_adds++;
+   }
    const bool m_cfg_backedge_recency_clear;  // (2026-07-13) 後方分岐(loop back-edge)で trigger table の recency を全クリア。aging 撤去に伴い recency reset をこれに一本化(発火で MAX→back-edge で 0=現在の反復内で発火済み)。既定 true。
    const bool m_cfg_trigger_hit_removal;  // (2026-07-13) vec load の飽和カウンタがヒット優勢(<= -threshold)に転じたら trigger table から降格削除。バースト誤登録の永続化を防ぐ本来の設計意図。既定 true(config reserveflow_trigger_hit_removal=false で無効化可)。
    const bool m_cfg_trigger_hit_removal_ignore_aware;  // (2026-07-14) hit-removal を ignore 対応化(AB2)。A: ignore 中エントリは削除しない。B'': hit-removal 時に ignore=true のエントリを un-ignore(recency ゲート撤去=バグ修正込み)。既定 true。
    const bool m_cfg_trigger_hyst;  // (2026-07-13) trigger table メンバシップのヒステリシス。有効時 add/miss検出/hit-removal を飽和端 ±4 に広げ、閾値±2跨ぎで振動する bimodal load の churn を抑制。既定 false(実験用)。
    const int m_cfg_hit_removal_threshold;  // (2026-07-13) hit-removal 側だけのヒステリシス閾値。removal は counter <= -this で発火。深くするほど removal しにくい(bimodal load を定着させる)。既定=m_MISS_RATE_THRESHOLD(2)。counter range は reserveflow_sat_range で拡張。
    const bool m_cfg_trigger_l1_only;  // (2026-07-14) 飽和カウンタの hit 判定を L1 ヒットのみに(L2 hit は miss 扱い)。既定 false(=L1+L2 hit)。hpcg 0x1cfec のような L1 低ヒット・L2 高ヒットの load を trigger 化するため。
+   const bool m_cfg_hit_removal_deactivate;  // (2026-07-25) hit-removal で erase せず ignore=true に非アクティブ化(エントリと ignore 状態を保持、erase→re-add churn を回避)。ミス優勢復帰で ignore=false に再活性。既定 false。
 
    bool m_show_rob;
 
@@ -613,7 +688,9 @@ private:
   struct regflow_trigger_entry_t {
      UInt64 pc;
      bool ignore;
-     UInt8 recency;     // (2026-07-11) 最近性 aging counter(0..RECENCY_MAX)。ベクトル命令(uop->last)デコード毎に -1、発火時 RECENCY_MAX に reset。>0 の間「最近実行」= 祖先無効化(ignore)の対象。
+     UInt8 recency;
+     bool dino_origin;  // (2026-07-22) ⑤ポート空きで登録されたエントリ。hit-removal(ミス駆動)の対象外にする。     // (2026-07-11) 最近性 aging counter(0..RECENCY_MAX)。ベクトル命令(uop->last)デコード毎に -1、発火時 RECENCY_MAX に reset。>0 の間「最近実行」= 祖先無効化(ignore)の対象。
+     bool deactivated;  // (2026-07-25) hit_removal_deactivate モードで hit-removal により ignore=true 非アクティブ化されたエントリの印。祖先無効化(gather による ignore=true)と区別し、ミス優勢復帰時の再アクティブ化はこの印が立つエントリのみに限定する(祖先無効化された上流 vle を誤って復活させない)。
   };  // (2026-07-12) item-C machinery 撤去に伴い inorder_ok / anc_suppressed フィールドを削除
   std::deque<regflow_trigger_entry_t> m_regflow_ino_trigger_table;  // ignore=true の場合は無視フラグが立っている
   const UInt64 m_trigger_table_size;  // (2026-07-11) Trigger Table 最大エントリ数(config: trigger_table_size, 既定8)。満杯で FIFO evict。
@@ -641,6 +718,31 @@ private:
   //   OoO なら発行できたのに、RS 先頭でない(古い命令が発行不可)ため in-order で潰された」数。
   //   命令単位(First uop)・1命令1回(RobEntry.lost_ooo_counted で重複防止)。分母は num_vecinst_reserve。
   UInt64 m_vec_inorder_lost_ooo = 0;
+  // (2026-07-16) 容量ベース criticality 計測: lost-OoO(ready+in-order-blocked)が起きた際に、
+  //   そのサイクルで issue スロットに空きがあったか(num_issued<dispatchWidth=バブル)を分離計測する。
+  //   レイテンシ律速(streamcluster)は空きスロット多=OoO で埋められる、リソース律速(AXPY)は空き少。
+  UInt64 m_lost_ooo_free_slot = 0;   // lost-OoO かつ issue スロット空き(バブル)
+  UInt64 m_lost_ooo_full_slot = 0;   // lost-OoO だが issue スロット飽和
+  // (2026-07-16) ベクトルメモリパイプ混雑度: 前回の *vec load/store* 発行からの間隔(cyc)を、
+  //   vec load 発行時にヒストグラム化。load と store は同じ VLSU/L1D パイプを共有するので、
+  //   両方を含めた「共有パイプが直前に遊んでいたか」を見る。レイテンシ律速(streamcluster)は
+  //   大きな隙間、リソース律速(AXPY: load+store でパイプ飽和)は密=小さい隙間、を検証する。
+  UInt64 m_last_vecmem_issue_cyc = 0;
+  // (2026-07-19) vec-mem ポートが空く(=最後の uop 占有終了)時刻。全 vec-mem uop 発行毎に cyc+OCC で更新。
+  //   selective-inorder の「真のアイドル gap」= 命令 first-uop 発行cyc − この値(前命令 last-uop の占有終了)。
+  //   1命令が複数uopで OCC ずつポートを占有する事実を反映し、axpy(密)の誤発火を防ぐ。
+  UInt64 m_vecmem_port_free_cyc = 0;
+  // (2026-07-22) ベクトル演算パイプの解放時刻。vec load と同じ「ready & ポート空き」で
+  //   演算命令も trigger table に登録する(ポリシーA)。arith_keep_ooo(子孫規則の上書き)は
+  //   使わない: trigger table 経由なら ignore で上流を無効化し、演算が OoO 起点になり
+  //   その子孫は in-order に落ちる(pr の縮約 recurrence を守れる)。
+  UInt64 m_vecarith_port_free_cyc = 0;
+
+  UInt64 m_vld_gap_le2 = 0;      // 間隔 <=2(密)
+  UInt64 m_vld_gap_3to8 = 0;     // 3..8
+  UInt64 m_vld_gap_9to20 = 0;    // 9..20
+  UInt64 m_vld_gap_21to50 = 0;   // 21..50
+  UInt64 m_vld_gap_gt50 = 0;     // >50(大きな隙間=レイテンシ待ち)
 
    // VecReserveHitFlow: キャッシュヒット率に応じたトリガと逆依存テーブル
    const size_t m_PAROOO2_TRIGGER_TABLE_SIZE = 8;

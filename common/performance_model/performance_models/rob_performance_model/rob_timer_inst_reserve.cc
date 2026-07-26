@@ -30,9 +30,21 @@ void RobTimer::manageInstructionReserve (RobEntry *entry)
       //   flow analysis の後に評価する(判定は count の +1 前の値を使うので順序が重要)。
       DynamicMicroOp *u = entry->uop;
       bool tainted = false;
-      if (u->getMicroOp()->isVecLoad() &&
-          m_mem_stats->getSaturationCounter(u->getMicroOp()->getInstruction()->getAddress()) >= m_MISS_RATE_THRESHOLD)
-        tainted = true;
+      if (u->getMicroOp()->isVecLoad()) {
+        UInt64 lpc = u->getMicroOp()->getInstruction()->getAddress();
+        // ミス飽和 または 選択的 in-order 学習で trigger 相当=tainted。
+        if (m_cfg_dino_miss_trigger && m_mem_stats->getSaturationCounter(lpc) >= m_MISS_RATE_THRESHOLD) {
+          // ① ミス飽和トリガ。default_inorder_miss_trigger=false で無効化できる
+          //   (「⑤ 選択的in-order だけで同等性能か」を検証するため)。
+          tainted = true;
+        }
+        else if (m_cfg_default_inorder && getDinoScore(lpc) >= m_dino_add_thresh) {
+          // (2026-07-19) selective-inorder 機構(利用率版の精密化): ポート idle gap + ready-but-InO-blocked-long を
+          //   満たすと学習された PC を OoO 化。axpy(自ストールで空く)を ready-blocked 条件で除外。
+          tainted = true;
+          m_dino_ooo_adds++;
+        }
+      }
       if (!tainted) {
         for (uint32_t i = 0; i < u->getMicroOp()->getSourceRegistersLength(); i++) {
           dl::Decoder::decoder_reg s = u->getMicroOp()->getSourceRegister(i);
@@ -156,22 +168,33 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
   //   recency の reset は loop back-edge での一括クリア(backedge-recency-clear, 既定有効)に一本化。
   //   → recency は「発火で MAX セット → 反復境界(back-edge)で 0 クリア」= 現在の反復内で発火済みか、を表す。
 
-  // キャッシュミス検出時にPCをテーブルに追加（dispatch付近）
-  if (entry->uop->getMicroOp()->isVecLoad() && entry->uop->isLast()) {
+  // trigger table への登録判定。vec load(ミス飽和 or ⑤ポート空き)に加え、
+  //   (2026-07-22) arith 有効時はベクトル演算も⑤ポート空きで登録対象にする(ポリシーA)。
+  const bool _is_vec_arith_cand = m_cfg_dino_arith &&
+      entry->uop->getMicroOp()->isVector() && !entry->uop->getMicroOp()->isVecMem();
+  if ((entry->uop->getMicroOp()->isVecLoad() || _is_vec_arith_cand) && entry->uop->isLast()) {
     UInt64 pc = entry->uop->getMicroOp()->getInstruction()->getAddress();
-    SInt8 counter = m_mem_stats->getSaturationCounter(pc);
+    // ミス飽和カウンタは vec load のみ有効(演算は -128 相当で①は成立しない)
+    SInt8 counter = entry->uop->getMicroOp()->isVecLoad()
+                    ? m_mem_stats->getSaturationCounter(pc) : (SInt8)(-128);
     // (2026-07-13) trigger table メンバシップのヒステリシス(config gated, 既定 false):
     //   閾値を跨ぐだけ(±2)で振動する bimodal load が add/hit-removal を反復して table を churn
     //   する(pr_web: adds/removals ~1626)のを防ぐため、有効時は add/miss検出/hit-removal を
     //   飽和端 ±4 に広げる。steady load は元々 ±4 に張り付くので挙動ほぼ不変、閾値跨ぎの振動のみ抑制。
     SInt8 miss_thr = m_cfg_trigger_hyst ? (SInt8)4 : m_MISS_RATE_THRESHOLD;
     // Saturation Counterが閾値以上の場合はキャッシュミスと判定
-    if (counter >= miss_thr) {
+    // (2026-07-22) trigger 候補 = ①ミス飽和 または ⑤ポート空き学習。
+    //   ⑤ を trigger table に載せることで、既存の ignore(祖先無効化)/recency/フラグ伝播を
+    //   そのまま再利用できる。狙いの形:
+    //     vluxei(ギャザー)がポート空きで trigger 化 → 上流の vle を ignore
+    //     → vle/vsll は OoO のまま(アドレス計算を先行させる)
+    //     → vluxei 以降は子孫として in-order(レジスタ節約)
+    //   直接 setOooDependency を呼ぶ実装では ignore が働かず、上流 vle が trigger のまま残って
+    //   vsll/vluxei が道連れで in-order に落ちていた。
+    const bool _dino_trigger = (m_cfg_default_inorder && getDinoScore(pc) >= m_dino_add_thresh);
+    if ((m_cfg_dino_miss_trigger && counter >= miss_thr) || _dino_trigger) {
       RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: High miss-rate detected at PC=%08lx(SeqID=%ld) (counter=%d, threshold=%d)\n",
               now.getCycleCount(), pc, entry->uop->getSequenceNumber(), counter, m_MISS_RATE_THRESHOLD);
-
-      // (2026-07-12) item-C machinery 撤去: Re-activating / hazard 無効化 / self-miss inorder_ok=false
-      //   を削除。いずれも inorder_ok(item-C, item_c_enable=false で常に未設定)に依存し不発だった。
 
       // 祖先トリガの存在判定: ooo_dependency を参照する高負荷ロードなら、近傍の既存トリガに無視フラグ
       bool depends_on_trigger = false;
@@ -193,6 +216,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
             if (it->recency > 0) {
               m_trigger_suppress_recency_nonzero++;
               it->ignore = true;
+              m_dbg_ignored[it->pc]++;   // (2026-07-23) この PC が祖先無効化で ignore された
               m_trigger_ignore_set++;
               RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Setting ignore flag for PC=%08lx by PC=%08lx\n",
                       now.getCycleCount(), it->pc, pc);
@@ -205,7 +229,9 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     }
     // (2026-07-12) item-C hit block(counter<=-threshold で inorder_ok=true にする経路)を撤去。
 
-    if (counter >= miss_thr &&
+    // (2026-07-21) ここが trigger table への実際の登録。185 行の ignore 設定ブロックとは
+    //   独立した if なので、こちらにも gate が要る(片方だけでは trigger_table_adds が変わらない)。
+    if (((m_cfg_dino_miss_trigger && counter >= miss_thr) || _dino_trigger) &&
         std::none_of(m_regflow_ino_trigger_table.begin(),
                      m_regflow_ino_trigger_table.end(),
                      [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; })) {
@@ -218,8 +244,11 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
         RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Table full, removing oldest PC=%08lx(SeqID=%ld) (table size before removal: %zu)\n",
                 now.getCycleCount(), removed_pc, entry->uop->getSequenceNumber(), m_regflow_ino_trigger_table.size() + 1);
       }
-      m_regflow_ino_trigger_table.push_back({pc, false, 0});  // 新規追加時は ignore=false/recency=0
+      m_regflow_ino_trigger_table.push_back({pc, false, 0, _dino_trigger && !(m_cfg_dino_miss_trigger && counter >= miss_thr), false});  // dino_origin: ⑤の学習で登録 かつ ①ミス飽和は非成立 / deactivated=false
       m_trigger_table_adds++;
+      // (2026-07-22) 由来を記録: ①ミス飽和が成立していれば miss、そうでなく⑤のみなら dino
+      if (m_cfg_dino_miss_trigger && counter >= miss_thr) m_dbg_add_by_miss[pc]++;
+      else if (_dino_trigger)                             m_dbg_add_by_dino[pc]++;
       probeTriggerHashShadow(pc);
       RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Added PC=%08lx(SeqID=%ld) to table (table size: %zu)\n",
               now.getCycleCount(), pc, entry->uop->getSequenceNumber(), m_regflow_ino_trigger_table.size());
@@ -229,12 +258,31 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
       }
     }
 
+    // (2026-07-25) 非アクティブ化モードの再アクティブ化: hit-deactivate で ignore=true になったエントリが
+    //   再びミス優勢(counter>=miss_thr)になったら ignore=false で active trigger に戻す。add 経路は
+    //   none_of(present) ガードで既存エントリを弾くため、再活性はここで別途行う。ミス駆動のみ対象なので
+    //   キャッシュヒットする上流 vle(dino由来)は再活性されず ignore=true(抑制)を維持する。
+    if (m_cfg_hit_removal_deactivate && m_cfg_dino_miss_trigger && counter >= miss_thr) {
+      auto react = std::find_if(m_regflow_ino_trigger_table.begin(), m_regflow_ino_trigger_table.end(),
+                                [pc](const regflow_trigger_entry_t &e){ return e.pc == pc; });
+      // hit-deactivate 由来(deactivated=true)のエントリのみ再活性。祖先無効化された vle(deactivated=false)は
+      //   ミスしても復活させない=抑制維持。
+      if (react != m_regflow_ino_trigger_table.end() && react->ignore && react->deactivated) {
+        react->ignore = false;
+        react->deactivated = false;
+      }
+    }
+
     // (2026-07-13) hit-based demotion(既定 true): PC がヒット優勢(counter <= -threshold)に
     //   転じたら trigger table から削除する。これが本来の設計意図。
     //   一過性のミスバースト(例: HPCG 0x1cf4c は 99% ヒットだが 13連続コールドミスで一時的に
     //   飽和カウンタが閾値超え → 登録)で誤登録された規則ストリーム/低ミス load を、ヒット定常に
     //   戻ったら降格する。従来は FIFO evict しか除去経路が無く、誤登録が永続していた。
-    if (m_cfg_trigger_hit_removal && counter <= -(SInt8)m_cfg_hit_removal_threshold) {
+    //   これが無いと DINOPORT(ミス指標排除)で「⑤ポート空きで登録 → ①ミス飽和で即削除」の
+    //   churn が起き、登録が維持されない(hpcg: adds 2,869,787 に対し hit_removals 2,869,785)。
+    //   エントリが即座に消えるため ignore(祖先無効化)を立てる相手も居なくなっていた。
+    if (m_cfg_dino_miss_trigger && m_cfg_trigger_hit_removal &&
+        counter <= -(SInt8)m_cfg_hit_removal_threshold) {
       auto rm = std::find_if(m_regflow_ino_trigger_table.begin(),
                              m_regflow_ino_trigger_table.end(),
                              [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; });
@@ -247,8 +295,24 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
         //     それが ignore した近傍(recency>0=同一反復で発火した)vle の ignore を解除する。gather が
         //     去った後も stale な抑制が残らないよう、recency で紐付けて局所解除(back-edge 一括解除の
         //     B1 は毎反復先頭で抑制が飛ぶので不採用)。
-        if (m_cfg_trigger_hit_removal_ignore_aware && rm->ignore) {
+        if (rm->dino_origin) {
+          // (2026-07-22) ⑤ポート空き由来の trigger は hit-removal(ミス駆動)の対象外。
+          //   hit-removal は「ミスと思ったらヒットだった」PC を消す機構であり、ポートの空きで
+          //   登録した trigger をヒット判定で消すのは筋違い(hpcg: vluxei が⑤で60万回登録される
+          //   端から①のhit-removalで全削除され、上流 vle が trigger のまま vsll/vluxei を
+          //   in-order に道連れにしていた)。
+        } else if (m_cfg_trigger_hit_removal_ignore_aware && rm->ignore) {
           // Level A: 抑制中は保持(削除しない)
+        } else if (m_cfg_hit_removal_deactivate) {
+          // (2026-07-25) 非アクティブ化モード: erase せず ignore=true にする。erase→re-add の churn で
+          //   上流 vle の ignore(祖先無効化)状態が失われ、vle が active trigger のまま index 計算
+          //   (vsll/vluxei)を in-order 化する pr_web 病理を断つ。再びミス優勢になれば add 経路で再活性。
+          //   un-ignore(Level B'')は走らせない(エントリは去らないので他の抑制を剥がす必要が無い)。
+          rm->ignore = true;
+          rm->recency = 0;
+          rm->deactivated = true;   // hit-removal 由来の非アクティブ化(祖先無効化と区別)。再活性対象。
+          m_trigger_table_hit_removals++;
+          m_dbg_hit_rm[pc]++;
         } else {
           if (m_cfg_trigger_hit_removal_ignore_aware) {
             // Level B''(recency ゲート撤去): 任意の hit-removal 時に、ignore=true のエントリを un-ignore。
@@ -265,6 +329,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
           }
           m_regflow_ino_trigger_table.erase(rm);
           m_trigger_table_hit_removals++;
+          m_dbg_hit_rm[pc]++;   // (2026-07-22) hit-removal を PC 別に
           RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Hit-demotion, removing PC=%08lx (counter=%d <= -%d)\n",
                   now.getCycleCount(), pc, counter, (int)m_MISS_RATE_THRESHOLD);
         }
@@ -282,6 +347,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
   if (it != m_regflow_ino_trigger_table.end() &&
       !it->ignore &&  // 無視フラグが立っていない（false）場合のみ
       entry->uop->getMicroOp()->getDestinationRegistersLength() > 0) {
+    m_dbg_fire[pc]++;   // (2026-07-22) この PC が trigger として発火
 
    {  // (2026-07-12) item-C の inorder_ok 自己in-order分岐を撤去。trigger-roll(miss-trigger)本体のみ残す。
 
@@ -302,6 +368,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
         if (older->recency > 0) {
           m_trigger_suppress_recency_nonzero++;
           older->ignore = true;
+          m_dbg_ignored[older->pc]++;   // (2026-07-23) この PC が祖先無効化で ignore された
           m_trigger_ignore_set++;
           RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Setting ignore flag for PC=%08lx(SeqID=%ld) (older entry)\n",
                   now.getCycleCount(), older->pc, entry->uop->getSequenceNumber());
@@ -342,7 +409,14 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     // ★return せず下のデータフロー再計算へ fall-through する。
     //   こうしないと ignore 命令(例: index ロード vle)が dest フラグを再計算できず、
     //   前の trigger が残した flag が使い回しレジスタ(v11)に残留し、後続(vsll)を誤って in-order 化する。
-    RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) is in table but ignored (fall-through to dataflow recompute)\n",
+    // (2026-07-25) recency は「発火したか」でなく「最近実行されたか」を表すべき。ignore でも
+    //   tag hit(テーブルに在り命令が到来)した以上、この PC は最近実行された祖先候補なので recency を
+    //   張り直す。これで抑制された vle が実行され続ける限り recency>0 を維持でき、gather 離脱時の
+    //   recency>0 un-ignore が正しく機能する(旧: 発火時のみ reset だったため ignore 中は recency=0 に
+    //   張り付き、recency ゲートの un-ignore が発火しなかった)。
+    it->recency = RECENCY_MAX;
+    m_trigger_recency_reset++;
+    RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: PC=%08lx(SeqID=%ld) is in table but ignored (recency refreshed, fall-through to dataflow recompute)\n",
             now.getCycleCount(), pc, entry->uop->getSequenceNumber());
   }
 
@@ -361,9 +435,17 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
     }
   }
 
+  // (2026-07-23) 上界測定: 免除 PC は絶対に in-order 化しない(常時 OoO)。
+  //   in-order 化の是非を切り分けるため、この PC だけ BASE 相当(OoO)にする。
+  //   dest フラグの再計算(下の isLast ブロック)は正常経路に任せ、
+  //   ここでは setReserveInst を「呼ばない」だけにして状態を壊さない。
+  const bool _ooo_exempt = !m_dino_ooo_exempt_pcs.empty() &&
+                           m_dino_ooo_exempt_pcs.count(pc_check);
+
   if (any_src_flagged) {
-    entry->uop->setReserveInst();  // descendant(ミスの子孫)→ in-order(両モード共通)
-  } else if (m_cfg_default_inorder && m_inflight_tainted_count == 0) {
+    if (!_ooo_exempt)
+      entry->uop->setReserveInst();  // descendant(ミスの子孫)→ in-order(両モード共通)
+  } else if (m_cfg_default_inorder && m_inflight_tainted_count == 0 && !_ooo_exempt) {
     // (2026-07-12) 新機構(default_inorder): 既定 in-order。
     //   ここに来るのは非trigger・非descendant の独立命令。in-flight にミス(本人 or 子孫)が無い
     //   (count==0)なら OoO にする意味がない(重ねる相手が居ない)ので in-order で電力節約。

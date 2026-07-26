@@ -114,14 +114,40 @@ RobTimer::RobTimer(
       , m_app(Sim()->getCfg()->getString("general/app"))
       , m_pref_target_log(strtol(Sim()->getCfg()->getStringArray("log/vec_pref_target_pc", core->getId()).c_str(), NULL, 16))
       , m_vec_store_inorder (Sim()->getCfg()->getBoolArray("research_option/vec_store_inorder", core->getId()))  // Vector Store 命令のみインオーダで実行する
-      , m_cfg_default_inorder (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/default_inorder", false))  // (2026-07-12) 新機構: 既定in-order+ミス在flight中のみ独立OoO。既定 false
+      , m_cfg_default_inorder ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_vec_inorder_default"; const char*ok="perf_model/core/rob_timer/default_inorder"; return c->hasKey(nk)?c->getBool(nk):(c->hasKey(ok)?c->getBool(ok):false); }())  // (2026-07-25 rename: prave2_vec_inorder_default, 旧 default_inorder 後方互換) ベクトル既定 in-order+選択的 OoO。既定 false
+      // (2026-07-23) 上界測定用: ここに列挙した PC は絶対に in-order 化しない(常時 OoO)。
+      //   区切りは ':'(コロン)。カンマは Sniper が配列化して getString() が segfault するため不可。
+      //   例: "0x15b90:0x15b94" で vsll/vluxei を強制 OoO 化 → BASE に届くか確認する。
+      , m_dino_ooo_exempt_pcs ([&]{ std::unordered_set<UInt64> s;
+          std::string cs = Sim()->getCfg()->hasKey("perf_model/core/rob_timer/dino_ooo_exempt_pcs") ? std::string(Sim()->getCfg()->getString("perf_model/core/rob_timer/dino_ooo_exempt_pcs").c_str()) : std::string("");
+          std::string t; for (size_t i = 0; i <= cs.size(); i++) {
+            if (i == cs.size() || cs[i] == ':' || cs[i] == ',') {
+              if (!t.empty()) s.insert(strtoull(t.c_str(), NULL, 16));
+              t.clear();
+            } else t.push_back(cs[i]);
+          } return s; }())
       , m_inflight_tainted_count (0)
+      , m_portbusy_occ ([&]{ int v=Sim()->getCfg()->getInt("general/vlen"), d=Sim()->getCfg()->getInt("general/dlen"), c=Sim()->getCfg()->getInt("perf_model/l1_dcache/cache_block_size"); int a=(d>0?v/d:1), b=(d>0?c*8/d:1); int o=(a<b?a:b); return o<1?1:o; }())
+      , m_dino_idle_thresh ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_portslack_gap_cyc"; const char*ok="perf_model/core/rob_timer/default_inorder_idle_thresh"; return c->hasKey(nk)?(int)c->getInt(nk):(c->hasKey(ok)?(int)c->getInt(ok):6); }())  // rename: prave2_portslack_gap_cyc(ポート空き gap 閾値cyc)
+      , m_dino_blocked_thresh ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_portslack_wait_cyc"; const char*ok="perf_model/core/rob_timer/default_inorder_blocked_thresh"; return c->hasKey(nk)?(int)c->getInt(nk):(c->hasKey(ok)?(int)c->getInt(ok):6); }())  // rename: prave2_portslack_wait_cyc(ready後 blocked 閾値cyc)
+      , m_dino_add_thresh ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_portslack_votes"; const char*ok="perf_model/core/rob_timer/default_inorder_add_thresh"; return c->hasKey(nk)?(int)c->getInt(nk):(c->hasKey(ok)?(int)c->getInt(ok):2); }())  // rename: prave2_portslack_votes(昇格に必要な学習票数)
+      , m_dino_counter_max (7)
+      // (2026-07-20) selective-inorder PC 表を有限化。既定 8 = ReserveFlow trigger table と同格。0 で無制限(上界測定用)。
+      , m_dino_table_size (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/default_inorder_table_size") ? (UInt64)Sim()->getCfg()->getInt("perf_model/core/rob_timer/default_inorder_table_size") : 8)
+      , m_dino_table_adds (0)
+      , m_dino_table_evictions (0)
+      , m_dino_table_evict_armed (0)
+      , m_dino_ooo_adds (0)
+      , m_cfg_dino_arith ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_portslack_arith"; const char*ok="perf_model/core/rob_timer/default_inorder_arith"; return c->hasKey(nk)?c->getBool(nk):(c->hasKey(ok)?c->getBool(ok):false); }())  // rename: prave2_portslack_arith(ポート空き OoO を vec 演算にも適用)
+      , m_vecarith_occ ([&]{ int v=Sim()->getCfg()->getInt("general/vlen"), d=Sim()->getCfg()->getInt("general/dlen"); return (d>0 && v/d>0) ? v/d : 1; }())
+      , m_cfg_dino_miss_trigger ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_dram_miss_ooo"; const char*ok="perf_model/core/rob_timer/default_inorder_miss_trigger"; return c->hasKey(nk)?c->getBool(nk):(c->hasKey(ok)?c->getBool(ok):true); }())  // rename: prave2_dram_miss_ooo(本物の DRAM ミスで OoO=MLP)
       , m_cfg_backedge_recency_clear (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_backedge_recency_clear", true))  // (2026-07-13) 後方分岐で trigger table recency 全クリア。aging 撤去に伴い recency reset をこれに一本化。既定 true
       , m_cfg_trigger_hit_removal (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal", true))  // (2026-07-13) ヒット転化(飽和カウンタ<= -threshold)した PC を trigger table から降格削除。バースト誤登録の永続化を断つ本来の設計意図。検証で BASE 越え維持(HPCG 0.85→1.00, pr_web は微減だが BASE 超)確認済 → 既定 true。
       , m_cfg_trigger_hit_removal_ignore_aware (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal_ignore_aware", true))  // (2026-07-14) hit-removal ignore対応(A:ignore中は非削除, B'':hit-removal時にignoreエントリをun-ignore=recencyゲート撤去のバグ修正込み)。AB2 として既定 true 採用。sssp/cc の churn を解消。
       , m_cfg_trigger_hyst (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hyst", false))  // (2026-07-13) trigger table メンバシップのヒステリシス(add/hit-removal を ±4 に)。bimodal churn 抑制。実験用・既定false。
       , m_cfg_hit_removal_threshold (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/reserveflow_hit_removal_threshold") ? (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/reserveflow_hit_removal_threshold") : (int)m_MISS_RATE_THRESHOLD)  // (2026-07-13) removal 側ヒステリシス閾値(counter<=-this で削除)。既定2。
       , m_cfg_trigger_l1_only (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_l1_only", false))  // (2026-07-14) 飽和カウンタ hit 判定を L1 のみに(L2 hit=miss扱い)。既定 false。
+      , m_cfg_hit_removal_deactivate (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/hit_removal_deactivate", false))  // (2026-07-25) hit-removal を erase でなく ignore=true 非アクティブ化に置換。erase→re-add churn で上流 vle の ignore(祖先無効化)が失われ index 計算が in-order 化する pr_web 病理を断つ。既定 false。
       , m_MAX_VECTOR_REG_HISTORY_SIZE(Sim()->getCfg()->getInt("perf_model/core/rob_timer/vec_reg_history_size"))
       , m_BACKWORD_DEP_TABLE_SIZE( Sim()->getCfg()->getInt("perf_model/core/rob_timer/backward_dep_table_size"))
       , m_reserve_nwindow_ordering_counter(0)
@@ -350,6 +376,19 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "vec-ooo-issue",    &vec_ooo_issue_count);
    registerStatsMetric("rob_timer", core->getId(), "scalar-ooo-issue", &scalar_ooo_issue_count);
    registerStatsMetric("rob_timer", core->getId(), "vec_inorder_lost_ooo", &m_vec_inorder_lost_ooo);  // (2026-07-11) ready だが in-order で潰された vec 命令数(命令単位)
+   registerStatsMetric("rob_timer", core->getId(), "lost_ooo_free_slot", &m_lost_ooo_free_slot);  // (2026-07-16) lost-OoO かつ issue スロット空き(バブル)
+   registerStatsMetric("rob_timer", core->getId(), "lost_ooo_full_slot", &m_lost_ooo_full_slot);  // (2026-07-16) lost-OoO だが issue スロット飽和
+   registerStatsMetric("rob_timer", core->getId(), "vld_gap_le2", &m_vld_gap_le2);
+   registerStatsMetric("rob_timer", core->getId(), "vld_gap_3to8", &m_vld_gap_3to8);
+   registerStatsMetric("rob_timer", core->getId(), "vld_gap_9to20", &m_vld_gap_9to20);
+   registerStatsMetric("rob_timer", core->getId(), "vld_gap_21to50", &m_vld_gap_21to50);
+   registerStatsMetric("rob_timer", core->getId(), "vld_gap_gt50", &m_vld_gap_gt50);
+   registerStatsMetric("rob_timer", core->getId(), "dino_ooo_adds", &m_dino_ooo_adds);
+   // (2026-07-20) selective-inorder PC 表の容量十分性を測る。evictions が多い = 表が小さすぎる。
+   //   evict_armed = taint 到達済みのまま追い出された数 = 学習の取りこぼし(性能への直接影響)。
+   registerStatsMetric("rob_timer", core->getId(), "dino_table_adds", &m_dino_table_adds);
+   registerStatsMetric("rob_timer", core->getId(), "dino_table_evictions", &m_dino_table_evictions);
+   registerStatsMetric("rob_timer", core->getId(), "dino_table_evict_armed", &m_dino_table_evict_armed);
 
    registerStatsMetric("rob_timer", core->getId(), "inst-vec-reserve-count",    &m_inst_vec_reserve_count);
 
@@ -479,10 +518,35 @@ RobTimer::~RobTimer()
    for(Rob::iterator it = this->rob.begin(); it != this->rob.end(); ++it)
       it->free();
 
+   {
+      // (2026-07-22) trigger 登録の由来ダンプ(vluxei が⑤で登録され①のhit-removalで消えるかの確認)
+      std::set<UInt64> pcs;
+      for (auto&kv:m_dbg_add_by_miss) pcs.insert(kv.first);
+      for (auto&kv:m_dbg_add_by_dino) pcs.insert(kv.first);
+      for (auto&kv:m_dbg_hit_rm)      pcs.insert(kv.first);
+      for (auto&kv:m_dbg_fire)       pcs.insert(kv.first);
+      for (auto&kv:m_dbg_ignored)    pcs.insert(kv.first);
+      if (FILE*fp=std::fopen("trigger_origin.csv","w")) {
+         std::fprintf(fp,"pc,add_by_miss,add_by_dino,hit_rm,fire,ignored\n");
+         for (UInt64 pc:pcs) {
+            std::fprintf(fp,"0x%lx,%lu,%lu,%lu,%lu,%lu\n", pc,
+               (unsigned long)(m_dbg_add_by_miss.count(pc)?m_dbg_add_by_miss[pc]:0),
+               (unsigned long)(m_dbg_add_by_dino.count(pc)?m_dbg_add_by_dino[pc]:0),
+               (unsigned long)(m_dbg_hit_rm.count(pc)?m_dbg_hit_rm[pc]:0),
+               (unsigned long)(m_dbg_fire.count(pc)?m_dbg_fire[pc]:0),
+               (unsigned long)(m_dbg_ignored.count(pc)?m_dbg_ignored[pc]:0));
+         }
+         std::fclose(fp);
+      }
+   }
    if (m_mem_access_fp) {
       std::fclose(m_mem_access_fp);
       m_mem_access_fp = NULL;
    }
+
+   // (2026-07-19) selective-inorder 診断ダンプ: 全 vec load PC の counter / big_gap率 / taint 数 / disasm。
+
+   // (2026-07-16) pipe-gap 解析ダンプ: tainted 化したロード PC と、その結果 OoO 発行した命令 PC を
 
    // [DISAMBIG-HAZARD] dump per-(load_pc, store_pc) hazard counts to CSV.
    if (!m_disambig_hazard_map.empty()) {
@@ -925,7 +989,10 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
                   entry->lastMemDepAddr = prodEntry->uop->getAddress().address;
                }
             } else {
-               entry->regReadyMax = std::max(entry->regReadyMax, prodEntry->done);
+               if (prodEntry->done > entry->regReadyMax) {
+                  entry->regReadyMax = prodEntry->done;
+                  // earliest-data-ready を伝播(ロードの非gated 最早データ ready 時刻)
+               }
             }
             LOG_ASSERT_ERROR(num_dtr < 128, "dependency list exceeds 128");
          }
@@ -1234,7 +1301,7 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 
          if (is_vldq_assign(&uop)) {
             --vec_load_queue;
-            ++m_num_vldq_alloc;  // 計装(2026-07-08): VLDQ 実割当回数(McPAT VLDQ 動的電力入力)
+            ++m_num_vldq_alloc;
             // fprintf(stderr, "vec_load_queue descrease: idx=%ld VLDQ=%ld %d %s\n",
             //          entry->uop->getSequenceNumber(), vec_load_queue, entry->uop->isFirst(),
             //    entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());
@@ -2001,6 +2068,7 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
    }
    SubsecondTime cycle_done = cycle_done_raw + 1ul;  // When the instruction can be committed
 
+
    if (uop.getMicroOp()->isLoad())
    {
       m_loads_count++;
@@ -2114,7 +2182,10 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
             depEntry->lastMemDepAddr = entry->uop->getAddress().address;
          }
       } else {
-         depEntry->regReadyMax = std::max(depEntry->regReadyMax, contribReady);
+         if (contribReady > depEntry->regReadyMax) {
+            depEntry->regReadyMax = contribReady;
+            // earliest-data-ready を伝播(ロードの非gated 最早データ ready 時刻)
+         }
       }
       depEntry->uop->removeDependency(uop.getSequenceNumber());
 
@@ -2365,7 +2436,10 @@ SubsecondTime RobTimer::doIssue()
                // vector_someone_cant_be_issuedが立っていると、スカラ命令によってベクトル命令の発行は禁止される
                // ベクトル命令は発行してはならない
                // (2026-07-11) canIssue==true(ready+資源空き)なのに in-order で潰された = lost OoO
-               if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) { m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true; }
+               if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) {
+                  m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true;
+                  if (num_issued < dispatchWidth) m_lost_ooo_free_slot++; else m_lost_ooo_full_slot++;
+               }
                canIssue = false;
             }
             if (uop->getMicroOp()->isVecStore() &&
@@ -2378,7 +2452,10 @@ SubsecondTime RobTimer::doIssue()
          // vector_someone_cant_be_issuedが立っていると、スカラ命令によってベクトル命令の発行は禁止される
          // ベクトル命令は発行してはならない
          // (2026-07-11) canIssue==true(ready+資源空き)なのに in-order で潰された = lost OoO
-         if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) { m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true; }
+         if (canIssue && uop->isFirst() && !entry->lost_ooo_counted) {
+            m_vec_inorder_lost_ooo++; entry->lost_ooo_counted = true;
+            if (num_issued < dispatchWidth) m_lost_ooo_free_slot++; else m_lost_ooo_full_slot++;
+         }
          KANATA_PRINTF ("L\t%ld\t%d\t%s\n", entry->global_sequence_id, 2, "Vector inorder, wait");
          m_kanata_generated_in_this_region = true;
          canIssue = false;
@@ -2463,6 +2540,75 @@ SubsecondTime RobTimer::doIssue()
       if (canIssue)
       {
          num_issued++;
+         // (2026-07-16) ベクトルメモリパイプ混雑度(命令単位)。load と store は同じパイプを共有するので、
+         //   前回の vec load/store 発行cycからの差を測り、vec load 発行時にヒストグラム化する。
+         if (uop->getMicroOp()->isVecMem() && uop->isFirst()) {
+            UInt64 cyc = now.getCycleCount();
+            UInt64 gap = (m_last_vecmem_issue_cyc == 0) ? 0 : (cyc - m_last_vecmem_issue_cyc);
+            m_last_vecmem_issue_cyc = cyc;
+            if (uop->getMicroOp()->isVecLoad()) {   // 隙間ヒストは taint 候補の load のみ計上
+               if      (gap <= 2)  m_vld_gap_le2++;
+               else if (gap <= 8)  m_vld_gap_3to8++;
+               else if (gap <= 20) m_vld_gap_9to20++;
+               else if (gap <= 50) m_vld_gap_21to50++;
+               else                m_vld_gap_gt50++;
+               // (2026-07-16) pipe-gap 機構(アウトカム連動フィードバック):
+               //   in-order(reserve)ロード: 大隙間直後 → OoO で埋める価値あり(+1)/ 密 → 不要(−1)。
+               //   OoO 済み(非reserve)ロード: 隙間が埋まった → OoO 成功、継続(+1)/
+               //     まだ大隙間 → OoO でも解決不能(compute 律速等)→ in-order に戻す(−1)。
+               //   → OoO 化で符号を反転。これにより「前倒しで隙間が縮む→−1 で in-order に戻る」自己消去
+               //     振動を、「埋まったら継続 / 埋まらなければ撤退」という正しい意味に置き換える。
+               //   (2026-07-17 実験)OoO 済みの効果判定を「閾値以下か(絶対)」でなく
+               //   「前回の隙間より小さくなったか(相対)」で行う版。改善している=OoO が効いている(+1)、
+               //   改善していない=頭打ち/解決不能(−1)。in-order 側の検出は従来どおり絶対閾値。
+               // (2026-07-19) selective-inorder 機構: 「ポート idle gap ≥ 閾値」かつ「ready なのに InO で
+               //   blocked ≥ 閾値(now − entry->ready)」を満たす in-order vec load PC を +1 学習。
+               //   ready-blocked 条件で axpy の「自分が遅くてポートが空く(ready 遅い)」を除外。
+               // (2026-07-21) default_inorder_arith=true のときベクトル演算も学習対象に含める。
+               //   vec-mem 命令は vec-mem ポート、vec-arith 命令は vec-arith ポートの空きを見る。
+               if (m_cfg_default_inorder && uop->getMicroOp()->isVecLoad()) {
+                  UInt64 lpc = uop->getMicroOp()->getInstruction()->getAddress();
+                  UInt64 ready_cyc = SubsecondTime::divideRounded(entry->ready, now.getPeriod());
+                  UInt64 blocked = (cyc > ready_cyc) ? (cyc - ready_cyc) : 0;
+                  // 真のアイドル gap = 前命令 last-uop の占有終了(m_vecmem_port_free_cyc)から現在まで。
+                  //   1命令が複数 uop で OCC ずつポートを占有する事実を反映(isFirst-only の gap では
+                  //   axpy の「前命令の残り uop で埋まっている 8cyc」を誤ってアイドル扱いしていた)。
+                  UInt64 true_idle = (cyc > m_vecmem_port_free_cyc) ? (cyc - m_vecmem_port_free_cyc) : 0;
+                  bool big_gap = (true_idle >= (UInt64)m_dino_idle_thresh);
+                  bool blocked_long = (blocked >= (UInt64)m_dino_blocked_thresh);
+                  if (uop->isReserveInst()) {
+                     // (2026-07-19 改)密(gap 無し=すでに vec-mem レーン連続稼働=重なって実行できている)は
+                     //   罰さず中立(0)。大 gap かつ ready-but-blocked-long(縮約待ちで止められた独立ロード)のみ +1。
+                     //   → coord1 は 49% の大 gap で +1 を積み上げ taint に到達(密 51% で相殺されない)。
+                     if (big_gap && blocked_long) bumpDinoScore(lpc, +1);
+                  }
+                  // (2026-07-19 実験)OoO 済み(非reserve)は降格しない=no-op。一度 OoO 化したら InO に戻さない。
+                  //   OoO が gap を埋める→big_gap 偽→降格 の自己消去振動を回避。reserve 側の true-idle 判定のみで
+                  //   taint の可否が決まる(axpy は密で +2 到達せず / streamcluster は真のアイドルで到達し固定)。
+               }
+            }
+            // (2026-07-19) 全 vec-mem uop でポート解放時刻を進める(isFirst→isLast の各 uop が OCC 占有)。
+            //   これにより次命令 first-uop の true_idle が「前命令の全 uop 占有終了からの真の空き」になる。
+            if (m_cfg_default_inorder && uop->getMicroOp()->isVecMem())
+               m_vecmem_port_free_cyc = now.getCycleCount() + (UInt64)m_portbusy_occ;
+         }
+
+         // (2026-07-22) ベクトル演算の「ready & ポート空き」学習(ポリシーA)。
+         //   vec load と同条件だが参照は vec-arith ポート。閾値到達で _dino_trigger 経由
+         //   trigger table に載る(arith_keep_ooo は使わない)。既定 OFF(default_inorder_arith)。
+         if (m_cfg_dino_arith && m_cfg_default_inorder && uop->isFirst() &&
+             uop->getMicroOp()->isVector() && !uop->getMicroOp()->isVecMem()) {
+            UInt64 acyc = now.getCycleCount();
+            UInt64 aready = SubsecondTime::divideRounded(entry->ready, now.getPeriod());
+            UInt64 ablocked = (acyc > aready) ? (acyc - aready) : 0;
+            UInt64 aidle = (acyc > m_vecarith_port_free_cyc) ? (acyc - m_vecarith_port_free_cyc) : 0;
+            if (uop->isReserveInst() &&
+                aidle >= (UInt64)m_dino_idle_thresh &&
+                ablocked >= (UInt64)m_dino_blocked_thresh) {
+               bumpDinoScore(uop->getMicroOp()->getInstruction()->getAddress(), +1);
+            }
+            m_vecarith_port_free_cyc = acyc + (UInt64)m_vecarith_occ;
+         }
          issueInstruction(i, next_event);
 
          // [DISAMBIG-HAZARD] At issue time of a load, compare when memory
@@ -2845,6 +2991,9 @@ void RobTimer::execute(uint64_t& instructionsExecuted, SubsecondTime& latency)
       RobEntry *e = &rob.at(i);
 
       if (e->done == now) {
+         //   投機が効いたか判定。delta>0(その間に独立命令が OoO 発行された)= 生産的 → 確信度 +1。
+         //   delta==0(AXPY 型: 重ねる仕事なし)= 非生産的 → −1。下限で当該 PC を blacklist 化。
+
          if (!e->kanata_registered) {
             DynamicMicroOp *uop = e->uop;
             e->global_sequence_id = m_core->getGlobalSequenceIdAndInc();
