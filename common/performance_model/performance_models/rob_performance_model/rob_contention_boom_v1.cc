@@ -148,12 +148,15 @@ void RobContentionBoomV1::doIssue(DynamicMicroOp &uop)
         // DCache 2ライン分なので2つのuopに分解されているのだが、
         // 1OpあたりはDLEN2つ分なので、2サイクル分発行キューを消費することになる.
         vecmem_used_until = m_now + std::min(m_rate_vlen_dlen, dlen_per_cacheline);
+        // (2026-07-30) util_gate: uop あたりの実占有(cyc)を積算(命令単位でない=正しいポート busy)。
+        m_vecmem_busy_cyc += std::min(m_rate_vlen_dlen, dlen_per_cacheline);
       } else {
         vecmem_used_until = m_now;
       }
     } else {
       // Vector ALU
       vecalu_used_until = m_now + m_rate_vlen_dlen;
+      m_vecarith_busy_cyc += m_rate_vlen_dlen;
     }
   }
 

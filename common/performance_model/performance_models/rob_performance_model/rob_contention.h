@@ -24,6 +24,10 @@ class RobContention {
       virtual void setvl(size_t vl) = 0;
       virtual void setvtype(size_t vsize, size_t vlmul) = 0;
       virtual SubsecondTime get_vecmem_used_until() = 0;
+      // (2026-07-30) util_gate 用: 実占有モデルから積算した vec-mem / vec-arith ポート busy 累積(cyc)。
+      //   命令あたりでなく uop あたりの実占有(doIssue で加算)。既定 0(未対応モデル)。
+      virtual UInt64 getVecMemBusyCyc()   const { return 0; }
+      virtual UInt64 getVecArithBusyCyc() const { return 0; }
 };
 
 #endif // __ROB_CONTENTION_H

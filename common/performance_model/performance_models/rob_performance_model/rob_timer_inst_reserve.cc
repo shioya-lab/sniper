@@ -244,7 +244,7 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
         RESERVE_DEBUG_PRINTF("%ld: VecReserveFlow: Table full, removing oldest PC=%08lx(SeqID=%ld) (table size before removal: %zu)\n",
                 now.getCycleCount(), removed_pc, entry->uop->getSequenceNumber(), m_regflow_ino_trigger_table.size() + 1);
       }
-      m_regflow_ino_trigger_table.push_back({pc, false, 0, _dino_trigger && !(m_cfg_dino_miss_trigger && counter >= miss_thr), false});  // dino_origin: ⑤の学習で登録 かつ ①ミス飽和は非成立 / deactivated=false
+      m_regflow_ino_trigger_table.push_back({pc, false, 0, _dino_trigger && !(m_cfg_dino_miss_trigger && counter >= miss_thr), false, 0, false});  // dino_origin / deactivated=false / sat_hits=0 / sat_deact=false
       m_trigger_table_adds++;
       // (2026-07-22) 由来を記録: ①ミス飽和が成立していれば miss、そうでなく⑤のみなら dino
       if (m_cfg_dino_miss_trigger && counter >= miss_thr) m_dbg_add_by_miss[pc]++;
@@ -344,8 +344,38 @@ void RobTimer::manageInstructionRegisterFlowAnalysis(RobEntry *entry)
       m_regflow_ino_trigger_table.begin(),
       m_regflow_ino_trigger_table.end(),
       [pc](const regflow_trigger_entry_t &entry) { return entry.pc == pc; });
+  // (2026-07-30) util_gate v9(二重カウンタ): 登録は ① dino score(GAP で +1)で行い、解放は
+  //   別建ての ② sat-deactivate カウンタで行う。dino_origin エントリが「両ポート飽和」下でヒット
+  //   するたび sat_hits++、閾値(m_util_sat_deact_hits)超で sat_deact=true にして発火を止める(=解放)。
+  //   自然な解除条件が無いので周期再プローブ(下)で sat_deact を一斉クリアし再判定する。
+  // (2026-07-30) util_gate: RMT ビット(OoO依存フラグ)参照で「依存により明示的に in-order 化」
+  //   されている命令 = OoO 領域(reordering-end)の子孫。これは port-slack trigger でも
+  //   OoO にしない(hpcg の gather 子孫の過剰 OoO=+11.7% を防ぐ)。
+  bool _src_dep_inorder = false;
+  if (m_cfg_util_gate && m_cfg_dep_exclude) {
+    for (uint32_t i = 0; i < entry->uop->getMicroOp()->getSourceRegistersLength(); i++) {
+      dl::Decoder::decoder_reg sr = entry->uop->getMicroOp()->getSourceRegister(i);
+      if (Sim()->getDecoder()->is_reg_vector(sr) && registerDependencies->hasOooDependency(sr)) { _src_dep_inorder = true; break; }
+    }
+  }
+  // ② sat-deactivate(build8 は OFF=m_cfg_sat_deact false): 飽和下で dino_origin エントリがヒットしたら
+  //    加算し、閾値で deactivate。axpy VLDQ 浪費対策の実験機能。build8 性能は exclusion のみで達成。
+  if (m_cfg_util_gate && m_cfg_sat_deact && it != m_regflow_ino_trigger_table.end() && it->dino_origin &&
+      !it->sat_deact && portsSaturated()) {
+    if (++it->sat_hits >= (UInt32)m_util_sat_deact_hits) {
+      it->sat_deact = true;
+      m_dbg_ps_sat++;
+    }
+  }
+  // 周期再プローブ: reprobe_period ヒットごとに全 sat_deact を解除し sat_hits をリセット(再判定)。
+  if (m_cfg_util_gate && m_cfg_sat_deact && ++m_util_reprobe_ctr >= (UInt64)m_util_reprobe_period) {
+    m_util_reprobe_ctr = 0;
+    for (auto &e : m_regflow_ino_trigger_table) { e.sat_deact = false; e.sat_hits = 0; }
+  }
   if (it != m_regflow_ino_trigger_table.end() &&
       !it->ignore &&  // 無視フラグが立っていない（false）場合のみ
+      !_src_dep_inorder &&  // util_gate: 依存 in-order 化(RMT フラグ付きソース)の子孫は fire しない
+      (!m_cfg_util_gate || !it->sat_deact) &&  // ② 飽和 deactivate されたエントリは発火させない(=解放)
       entry->uop->getMicroOp()->getDestinationRegistersLength() > 0) {
     m_dbg_fire[pc]++;   // (2026-07-22) この PC が trigger として発火
 

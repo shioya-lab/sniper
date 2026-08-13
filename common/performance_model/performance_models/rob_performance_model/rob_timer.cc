@@ -141,6 +141,17 @@ RobTimer::RobTimer(
       , m_cfg_dino_arith ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_portslack_arith"; const char*ok="perf_model/core/rob_timer/default_inorder_arith"; return c->hasKey(nk)?c->getBool(nk):(c->hasKey(ok)?c->getBool(ok):false); }())  // rename: prave2_portslack_arith(ポート空き OoO を vec 演算にも適用)
       , m_vecarith_occ ([&]{ int v=Sim()->getCfg()->getInt("general/vlen"), d=Sim()->getCfg()->getInt("general/dlen"); return (d>0 && v/d>0) ? v/d : 1; }())
       , m_cfg_dino_miss_trigger ([&]{ auto*c=Sim()->getCfg(); const char*nk="perf_model/core/rob_timer/prave2_dram_miss_ooo"; const char*ok="perf_model/core/rob_timer/default_inorder_miss_trigger"; return c->hasKey(nk)?c->getBool(nk):(c->hasKey(ok)?c->getBool(ok):true); }())  // rename: prave2_dram_miss_ooo(本物の DRAM ミスで OoO=MLP)
+      // (2026-07-30) two-port 利用率 gate(ready-blocked counter の置換)。既定 OFF。
+      , m_cfg_util_gate (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/prave2_portslack_util_gate", false))
+      , m_util_gate_pct ([&]{ auto*c=Sim()->getCfg(); const char*k="perf_model/core/rob_timer/prave2_portslack_util_pct"; return c->hasKey(k)?(int)c->getInt(k):95; }())
+      , m_util_low ([&]{ auto*c=Sim()->getCfg(); const char*k="perf_model/core/rob_timer/prave2_portslack_util_low"; return c->hasKey(k)?(int)c->getInt(k):0; }())   // 既定0=無効(利用率下限は失敗のため撤回)
+      , m_util_win ([&]{ auto*c=Sim()->getCfg(); const char*k="perf_model/core/rob_timer/prave2_portslack_util_win"; return c->hasKey(k)?(int)c->getInt(k):64; }())
+      , m_util_sat_deact_hits ([&]{ auto*c=Sim()->getCfg(); const char*k="perf_model/core/rob_timer/prave2_portslack_sat_deact_hits"; return c->hasKey(k)?(int)c->getInt(k):2000; }())
+      , m_util_reprobe_period ([&]{ auto*c=Sim()->getCfg(); const char*k="perf_model/core/rob_timer/prave2_portslack_sat_reprobe"; return c->hasKey(k)?(int)c->getInt(k):50000; }())
+      , m_util_arith_gate (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/prave2_portslack_arith_gate", false))
+      , m_cfg_dep_exclude (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/prave2_portslack_dep_exclude", true))   // build8: 依存 in-order 化子孫を port-slack で OoO しない。既定 ON。
+      , m_cfg_sat_deact (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/prave2_portslack_sat_deact", false))   // build8: sat-deactivate OFF。既定 false。
+      , m_cfg_dep_exclude_reg (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/prave2_portslack_dep_exclude_reg", true))   // 登録時の依存(未ready)除外。既定 true。
       , m_cfg_backedge_recency_clear (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_backedge_recency_clear", true))  // (2026-07-13) 後方分岐で trigger table recency 全クリア。aging 撤去に伴い recency reset をこれに一本化。既定 true
       , m_cfg_trigger_hit_removal (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal", true))  // (2026-07-13) ヒット転化(飽和カウンタ<= -threshold)した PC を trigger table から降格削除。バースト誤登録の永続化を断つ本来の設計意図。検証で BASE 越え維持(HPCG 0.85→1.00, pr_web は微減だが BASE 超)確認済 → 既定 true。
       , m_cfg_trigger_hit_removal_ignore_aware (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/reserveflow_trigger_hit_removal_ignore_aware", true))  // (2026-07-14) hit-removal ignore対応(A:ignore中は非削除, B'':hit-removal時にignoreエントリをun-ignore=recencyゲート撤去のバグ修正込み)。AB2 として既定 true 採用。sssp/cc の churn を解消。
@@ -384,6 +395,12 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "vld_gap_21to50", &m_vld_gap_21to50);
    registerStatsMetric("rob_timer", core->getId(), "vld_gap_gt50", &m_vld_gap_gt50);
    registerStatsMetric("rob_timer", core->getId(), "dino_ooo_adds", &m_dino_ooo_adds);
+   registerStatsMetric("rob_timer", core->getId(), "util_vecmem_busy_total", &m_vecmem_busy_total);
+   registerStatsMetric("rob_timer", core->getId(), "util_vecarith_busy_total", &m_vecarith_busy_total);
+   registerStatsMetric("rob_timer", core->getId(), "util_gate_checks", &m_dbg_ps_tot);
+   registerStatsMetric("rob_timer", core->getId(), "util_gate_saturated", &m_dbg_ps_sat);
+   registerStatsMetric("rob_timer", core->getId(), "util_max_mem_pct", &m_dbg_max_mem_util);
+   registerStatsMetric("rob_timer", core->getId(), "util_max_arith_pct", &m_dbg_max_arith_util);
    // (2026-07-20) selective-inorder PC 表の容量十分性を測る。evictions が多い = 表が小さすぎる。
    //   evict_armed = taint 到達済みのまま追い出された数 = 学習の取りこぼし(性能への直接影響)。
    registerStatsMetric("rob_timer", core->getId(), "dino_table_adds", &m_dino_table_adds);
@@ -944,7 +961,9 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
       {
          for(unsigned int i = 0; i < entry->uop->getDependenciesLength(); ++i)
          {
-            RobEntry *prodEntry = this->findEntryBySequenceNumber(entry->uop->getDependency(i));
+            uint64_t _fdep = entry->uop->getDependency(i);
+            if (!(rob.size() && _fdep >= rob[0].uop->getSequenceNumber())) continue;  // producer retire 済=forward 元なし
+            RobEntry *prodEntry = this->findEntryBySequenceNumber(_fdep);
             // If we depend on a store
             if (prodEntry->uop->getMicroOp()->isStore() &&
                 !prodEntry->uop->getMicroOp()->isVector())  // In Vector, remove dependency for forwarding not support.
@@ -974,13 +993,21 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
          mem_dep_set.insert(entry->uop->getMemoryDependency(mi));
       for(unsigned int i = 0; i < entry->uop->getDependenciesLength(); ++i)
       {
-         RobEntry *prodEntry = this->findEntryBySequenceNumber(entry->uop->getDependency(i));
+         uint64_t _dep = entry->uop->getDependency(i);
+         if (!(rob.size() && _dep >= rob[0].uop->getSequenceNumber())) {
+            // producer 既に retire = 依存は満たされた(結果は過去に確定) → 依存リストから外す
+            // readyMax は過去値=不変なので加算不要(retire 済 producer の done は既に反映済み)
+            deps_to_remove[num_dtr++] = _dep;
+            LOG_ASSERT_ERROR(num_dtr < 128, "dependency list exceeds 128");
+            continue;
+         }
+         RobEntry *prodEntry = this->findEntryBySequenceNumber(_dep);
          minProducerDistance = std::min( minProducerDistance,  entry->uop->getSequenceNumber() - prodEntry->uop->getSequenceNumber() );
-         const bool is_mem_dep = mem_dep_set.count(entry->uop->getDependency(i)) > 0;
+         const bool is_mem_dep = mem_dep_set.count(_dep) > 0;
          if (prodEntry->done != SubsecondTime::MaxTime())
          {
             // If producer is already done (but hasn't reached writeback stage), remove it from our dependency list
-            deps_to_remove[num_dtr++] = entry->uop->getDependency(i);
+            deps_to_remove[num_dtr++] = _dep;
             entry->readyMax = std::max(entry->readyMax, prodEntry->done);
             if (is_mem_dep) {
                if (prodEntry->done > entry->memReadyMax) {
@@ -1726,13 +1753,18 @@ bool RobTimer::allocateRegister (RobEntry *entry, SubsecondTime **cpiFrontEnd)
             *cpiFrontEnd = &m_cpiVPhyRegFull;
          } else if (alloc_result == RegisterManager::AllocChain) {
             // fprintf (stderr, "Chain Entry check: %ld, %d\n", entry->uop->getSequenceNumber(), entry->uop->getMicroOp()->UopIdx());
+            // backward-walk to the group's first uop, bounded by the ROB front.
+            // If the first uop already retired (degenerate tiny-VLDQ ordering), stop gracefully
+            // instead of asserting inside findEntryBySequenceNumber.
             UInt64 index = 1;
-            RobEntry *firstEntry = findEntryBySequenceNumber(entry->uop->getSequenceNumber() - index);
-            while (!firstEntry->uop->isFirst()) {
-               index++;
+            UInt64 rob_front_seq = rob[0].uop->getSequenceNumber();
+            RobEntry *firstEntry = NULL;
+            while (entry->uop->getSequenceNumber() - index >= rob_front_seq) {
                firstEntry = findEntryBySequenceNumber(entry->uop->getSequenceNumber() - index);
+               if (firstEntry->uop->isFirst()) break;
+               index++;
             }
-            if (firstEntry->uop->isReserveInst()) {
+            if (firstEntry && firstEntry->uop->isFirst() && firstEntry->uop->isReserveInst()) {
                uop->setReserveInst();
             }
          }
@@ -1787,10 +1819,22 @@ bool RobTimer::allocateRegister (RobEntry *entry, SubsecondTime **cpiFrontEnd)
       if (uop->getMicroOp()->isFirst()) {
          uop->setVecNormalAtAlloc(uop->isUseNormalRegisterGroup());
       } else {
+         // backward-walk to the group's first uop, bounded by the ROB front.
+         // If the first uop already retired (degenerate tiny-VLDQ ordering), fall back to
+         // this uop's own register-group classification instead of asserting.
          UInt64 fidx = 1;
-         RobEntry *fe = findEntryBySequenceNumber(uop->getSequenceNumber() - fidx);
-         while (!fe->uop->isFirst()) { fidx++; fe = findEntryBySequenceNumber(uop->getSequenceNumber() - fidx); }
-         uop->setVecNormalAtAlloc(fe->uop->getVecNormalAtAlloc());
+         UInt64 rob_front_seq = rob[0].uop->getSequenceNumber();
+         RobEntry *fe = NULL;
+         while (uop->getSequenceNumber() - fidx >= rob_front_seq) {
+            fe = findEntryBySequenceNumber(uop->getSequenceNumber() - fidx);
+            if (fe->uop->isFirst()) break;
+            fidx++;
+         }
+         if (fe && fe->uop->isFirst()) {
+            uop->setVecNormalAtAlloc(fe->uop->getVecNormalAtAlloc());
+         } else {
+            uop->setVecNormalAtAlloc(uop->isUseNormalRegisterGroup());
+         }
       }
    }
 
@@ -2580,7 +2624,26 @@ SubsecondTime RobTimer::doIssue()
                      // (2026-07-19 改)密(gap 無し=すでに vec-mem レーン連続稼働=重なって実行できている)は
                      //   罰さず中立(0)。大 gap かつ ready-but-blocked-long(縮約待ちで止められた独立ロード)のみ +1。
                      //   → coord1 は 49% の大 gap で +1 を積み上げ taint に到達(密 51% で相殺されない)。
-                     if (big_gap && blocked_long) bumpDinoScore(lpc, +1);
+                     // (2026-07-30) util_gate: ready-blocked の代わりに「両ポート未飽和」で gate。
+                     //   axpy は mem 飽和で、jacobi は arith 飽和で抑止。sc は両方<閾値で発動。
+                     if (m_cfg_util_gate) {
+                        bool _sat = portsSaturated();
+                        m_dbg_ps_tot++; if (_sat) m_dbg_ps_sat++;
+                        // (2026-07-30) ready-blocked の代替: 「真のポート空き gap・未飽和」で登録。さらに
+                        //   依存(RMT)登録除外: アドレス source が OoO 領域の産物(=index が in-flight ロード由来=
+                        //   アドレス未 ready)なロードは登録しない。graph gather(sssp_road/cc_twitter)の過剰登録/
+                        //   有害 OoO を、バースト窓に無関係な「readiness の構造的判定」で断つ。
+                        bool _addr_not_ready = false;
+                        if (m_cfg_dep_exclude_reg) {
+                           for (uint32_t si = 0; si < uop->getMicroOp()->getSourceRegistersLength(); si++) {
+                              dl::Decoder::decoder_reg sr = uop->getMicroOp()->getSourceRegister(si);
+                              if (Sim()->getDecoder()->is_reg_vector(sr) && registerDependencies->hasOooDependency(sr)) { _addr_not_ready = true; break; }
+                           }
+                        }
+                        if (big_gap && !_sat && m_last_mem_util_pct >= m_util_low && !_addr_not_ready) bumpDinoScore(lpc, +1);
+                     } else {
+                        if (big_gap && blocked_long) bumpDinoScore(lpc, +1);
+                     }
                   }
                   // (2026-07-19 実験)OoO 済み(非reserve)は降格しない=no-op。一度 OoO 化したら InO に戻さない。
                   //   OoO が gap を埋める→big_gap 偽→降格 の自己消去振動を回避。reserve 側の true-idle 判定のみで
@@ -2589,25 +2652,56 @@ SubsecondTime RobTimer::doIssue()
             }
             // (2026-07-19) 全 vec-mem uop でポート解放時刻を進める(isFirst→isLast の各 uop が OCC 占有)。
             //   これにより次命令 first-uop の true_idle が「前命令の全 uop 占有終了からの真の空き」になる。
-            if (m_cfg_default_inorder && uop->getMicroOp()->isVecMem())
+            if (m_cfg_default_inorder && uop->getMicroOp()->isVecMem()) {
                m_vecmem_port_free_cyc = now.getCycleCount() + (UInt64)m_portbusy_occ;
+               // (2026-07-30) util_gate 用: busy は自前近似でなく実占有モデル(rob_contention)から取る。
+               //   命令単位でなく uop 単位の正しいポート busy。両ポート分を同期して window 更新。
+               if (m_rob_contention) {
+                  m_vecmem_busy_total   = m_rob_contention->getVecMemBusyCyc();
+                  m_vecarith_busy_total = m_rob_contention->getVecArithBusyCyc();
+               }
+               updateUtilWindow(now.getCycleCount());
+            }
          }
 
          // (2026-07-22) ベクトル演算の「ready & ポート空き」学習(ポリシーA)。
          //   vec load と同条件だが参照は vec-arith ポート。閾値到達で _dino_trigger 経由
          //   trigger table に載る(arith_keep_ooo は使わない)。既定 OFF(default_inorder_arith)。
-         if (m_cfg_dino_arith && m_cfg_default_inorder && uop->isFirst() &&
+         // (2026-07-30) vec-arith の busy 追跡は arith トリガの有無に依らず default_inorder なら常時行う
+         //   (util_gate が arith 飽和を検出するのに必要。トリガ登録だけ m_cfg_dino_arith で gate)。
+         if (m_cfg_default_inorder && uop->isFirst() &&
              uop->getMicroOp()->isVector() && !uop->getMicroOp()->isVecMem()) {
             UInt64 acyc = now.getCycleCount();
             UInt64 aready = SubsecondTime::divideRounded(entry->ready, now.getPeriod());
             UInt64 ablocked = (acyc > aready) ? (acyc - aready) : 0;
             UInt64 aidle = (acyc > m_vecarith_port_free_cyc) ? (acyc - m_vecarith_port_free_cyc) : 0;
-            if (uop->isReserveInst() &&
-                aidle >= (UInt64)m_dino_idle_thresh &&
-                ablocked >= (UInt64)m_dino_blocked_thresh) {
-               bumpDinoScore(uop->getMicroOp()->getInstruction()->getAddress(), +1);
+            // (2026-07-30) util_gate: arith も ready-blocked の代わりに「両ポート未飽和」で gate。
+            //   飽和時は -1 で能動降格(load 側と同様、漏れ昇格の固着を防ぐ)。
+            if (m_cfg_dino_arith &&
+                uop->isReserveInst() &&
+                aidle >= (UInt64)m_dino_idle_thresh) {
+               UInt64 apc = uop->getMicroOp()->getInstruction()->getAddress();
+               if (m_cfg_util_gate) {
+                  // ready-blocked 代替: 未飽和で登録。依存(未ready)登録除外も適用(source が OoO 依存なら登録しない)。
+                  bool _asrc_not_ready = false;
+                  if (m_cfg_dep_exclude_reg) {
+                     for (uint32_t si = 0; si < uop->getMicroOp()->getSourceRegistersLength(); si++) {
+                        dl::Decoder::decoder_reg sr = uop->getMicroOp()->getSourceRegister(si);
+                        if (Sim()->getDecoder()->is_reg_vector(sr) && registerDependencies->hasOooDependency(sr)) { _asrc_not_ready = true; break; }
+                     }
+                  }
+                  if (!portsSaturated() && m_last_arith_util_pct >= m_util_low && !_asrc_not_ready) bumpDinoScore(apc, +1);
+               } else if (ablocked >= (UInt64)m_dino_blocked_thresh) {
+                  bumpDinoScore(apc, +1);
+               }
             }
             m_vecarith_port_free_cyc = acyc + (UInt64)m_vecarith_occ;
+            // (2026-07-30) util_gate 用: 実占有モデル(rob_contention)から両ポート busy を同期し window 更新。
+            if (m_rob_contention) {
+               m_vecmem_busy_total   = m_rob_contention->getVecMemBusyCyc();
+               m_vecarith_busy_total = m_rob_contention->getVecArithBusyCyc();
+            }
+            updateUtilWindow(acyc);
          }
          issueInstruction(i, next_event);
 

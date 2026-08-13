@@ -57,6 +57,11 @@ class RobContentionBoomV1 : public RobContention {
       }
 
       SubsecondTime get_vecmem_used_until () { return vecmem_used_until; }
+      // (2026-07-30) util_gate 用: doIssue で各 uop の実占有(cyc)を積算。命令でなく uop 単位。
+      UInt64 m_vecmem_busy_cyc = 0;
+      UInt64 m_vecarith_busy_cyc = 0;
+      UInt64 getVecMemBusyCyc()   const override { return m_vecmem_busy_cyc; }
+      UInt64 getVecArithBusyCyc() const override { return m_vecarith_busy_cyc; }
 
 };
 

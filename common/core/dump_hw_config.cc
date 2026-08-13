@@ -44,7 +44,12 @@ DumpHwConfig::DumpHwConfig(uint64_t id)
 
     bool use_bloom_filter = Sim()->getCfg()->getBool("perf_model/core/rob_timer/bloom_filter");
     if (use_bloom_filter) {
-        vldq_width = 1 << Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_length");
+        // Bloom filter(2^length ビット)は 64-bit SRAM の2バンク構成で実装する想定。
+        // McPAT LoadQ の実効エントリ幅 = 全ビット数 / 2バンク = 2^(length-1)。
+        //   例: length=7 → 128/2 = 64 bit, length=8 → 256/2 = 128 bit。
+        // (以前は 2^length をそのまま幅にしていたため、エントリ数が少ない DINO でも
+        //  VLDQ 面積が BASE を上回る不当な結果になっていた。バンク分割で是正。)
+        vldq_width = 1 << (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_length") - 1);
     } else {
         vldq_width = 64;
     }

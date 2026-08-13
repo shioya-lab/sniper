@@ -591,6 +591,22 @@ private:
    // (2026-07-22) ベクトル演算も「ready & ポート空き」で trigger 学習する。既定 false。
    const bool m_cfg_dino_arith;
    const int  m_vecarith_occ;   // 演算1命令のパイプ占有 cyc = vlen/dlen
+   // (2026-07-30) two-port 利用率 gate: vec-mem / vec-arith のどちらかの window 利用率が
+   //   閾値(%)以上=飽和なら port-slack トリガを抑止する。ready-blocked counter
+   //   (per-instruction ready 時刻)を置換する HW 簡素化版。既定 false=現行(ready-blocked)。
+   const bool m_cfg_util_gate;
+   const int  m_util_gate_pct;   // 飽和とみなす利用率(%)。既定 95
+   const int  m_util_low;        // (2026-07-30) 登録の contention 下限(%)。ポート利用率がこれ未満=latency律速→登録しない。既定 50
+   const int  m_util_win;        // 利用率 window 幅(cyc)。既定 64
+   // (2026-07-30) 飽和 deactivate + 周期再プローブ: 飽和下で fire したエントリを N 回で ignore、
+   //   自然な解除条件が無いので M 命令ごとに sat_deact エントリを一斉再アクティブ化して再判定。
+   const int  m_util_sat_deact_hits;  // 飽和下 fire 何回で deactivate。既定 2000
+   const int  m_util_reprobe_period;  // 何命令ごとに再プローブ(全 sat_deact 解除)。既定 50000
+   const bool m_util_arith_gate;      // true=mem/arith 両ポート飽和で抑止 / false=mem のみ(既定)。arith 飽和は OoO 有益なこともある。
+   const bool m_cfg_dep_exclude;      // (2026-07-30) 依存 in-order 化(RMT)子孫を port-slack で OoO しない exclusion。build8 既定 true。
+   const bool m_cfg_sat_deact;        // (2026-07-30) 飽和下 fire で port-slack エントリを deactivate。build8 は OFF(既定 false)。axpy VLDQ 削減用の実験機能。
+   const bool m_cfg_dep_exclude_reg;  // (2026-07-30) 登録時にアドレス source が OoO 依存(未ready)なロードを bumpDinoScore しない。graph gather の過剰登録/有害OoOを断つ。既定 true。
+   UInt64 m_util_reprobe_ctr = 0;
    // (2026-07-22) trigger 登録の由来を PC 別に切り分ける計装。
    //   add_by_miss = ①ミス飽和のみで登録 / add_by_dino = ⑤ポート空きが関与して登録 /
    //   hit_rm = hit-removal で削除。vluxei が⑤で登録され①のhit-removalで消されているかを見る。
@@ -691,6 +707,8 @@ private:
      UInt8 recency;
      bool dino_origin;  // (2026-07-22) ⑤ポート空きで登録されたエントリ。hit-removal(ミス駆動)の対象外にする。     // (2026-07-11) 最近性 aging counter(0..RECENCY_MAX)。ベクトル命令(uop->last)デコード毎に -1、発火時 RECENCY_MAX に reset。>0 の間「最近実行」= 祖先無効化(ignore)の対象。
      bool deactivated;  // (2026-07-25) hit_removal_deactivate モードで hit-removal により ignore=true 非アクティブ化されたエントリの印。祖先無効化(gather による ignore=true)と区別し、ミス優勢復帰時の再アクティブ化はこの印が立つエントリのみに限定する(祖先無効化された上流 vle を誤って復活させない)。
+     UInt32 sat_hits;   // (2026-07-30) util_gate: 飽和下で fire した回数。閾値超で ignore=true(sat_deact)。
+     bool sat_deact;    // (2026-07-30) util_gate による飽和 deactivate の印。周期再プローブで解除する対象。
   };  // (2026-07-12) item-C machinery 撤去に伴い inorder_ok / anc_suppressed フィールドを削除
   std::deque<regflow_trigger_entry_t> m_regflow_ino_trigger_table;  // ignore=true の場合は無視フラグが立っている
   const UInt64 m_trigger_table_size;  // (2026-07-11) Trigger Table 最大エントリ数(config: trigger_table_size, 既定8)。満杯で FIFO evict。
@@ -737,6 +755,51 @@ private:
   //   使わない: trigger table 経由なら ignore で上流を無効化し、演算が OoO 起点になり
   //   その子孫は in-order に落ちる(pr の縮約 recurrence を守れる)。
   UInt64 m_vecarith_port_free_cyc = 0;
+
+  // (2026-07-30) two-port 利用率 gate 用。各ポート累積 busy cyc + 直近 window の利用率(%)。
+  //   busy_total は uop 発行毎に OCC を加算。window 境界(m_util_win cyc)ごとに直近利用率を確定。
+  UInt64 m_vecmem_busy_total = 0;
+  UInt64 m_vecarith_busy_total = 0;
+  UInt64 m_util_win_start_cyc = 0;
+  UInt64 m_util_win_mem_busy0 = 0;
+  UInt64 m_util_win_arith_busy0 = 0;
+  int m_last_mem_util_pct = 0;
+  int m_last_arith_util_pct = 0;
+  bool m_util_warmed = false;   // 最初の window が確定するまで false(warmup 中は抑止=spurious 昇格防止)
+  // (2026-07-30) デバッグ: 飽和判定の実測。ps_tot=判定回数, ps_sat=飽和(抑止)回数, max_*=直近利用率の最大。
+  UInt64 m_dbg_ps_tot = 0;
+  UInt64 m_dbg_ps_sat = 0;
+  UInt64 m_dbg_max_mem_util = 0;
+  UInt64 m_dbg_max_arith_util = 0;
+
+  // (2026-07-30) window 幅を跨いだら直近利用率(%)を確定し window をリセット。busy 加算点で呼ぶ。
+  inline void updateUtilWindow(UInt64 cyc) {
+    if (m_util_win_start_cyc == 0) {   // 初回: window 起点を実 cyc に初期化(巨大 span で util≈0 を防ぐ)。
+      m_util_win_start_cyc = cyc;
+      m_util_win_mem_busy0 = m_vecmem_busy_total;
+      m_util_win_arith_busy0 = m_vecarith_busy_total;
+      return;
+    }
+    if (cyc >= m_util_win_start_cyc + (UInt64)m_util_win) {
+      UInt64 span = cyc - m_util_win_start_cyc;
+      if (span > 0) {
+        m_last_mem_util_pct   = (int)((m_vecmem_busy_total  - m_util_win_mem_busy0)  * 100 / span);
+        m_last_arith_util_pct = (int)((m_vecarith_busy_total - m_util_win_arith_busy0) * 100 / span);
+        m_util_warmed = true;
+      }
+      m_util_win_start_cyc = cyc;
+      m_util_win_mem_busy0 = m_vecmem_busy_total;
+      m_util_win_arith_busy0 = m_vecarith_busy_total;
+      if ((UInt64)m_last_mem_util_pct   > m_dbg_max_mem_util)   m_dbg_max_mem_util   = m_last_mem_util_pct;
+      if ((UInt64)m_last_arith_util_pct > m_dbg_max_arith_util) m_dbg_max_arith_util = m_last_arith_util_pct;
+    }
+  }
+  // どちらかのポートが飽和(直近 window 利用率 >= 閾値)なら true = port-slack トリガ抑止。
+  //   warmup 中(最初の window 未確定)は true=抑止して spurious 昇格を防ぐ。
+  inline bool portsSaturated() const {
+    if (!m_util_warmed) return true;
+    return (m_last_mem_util_pct >= m_util_gate_pct) || (m_last_arith_util_pct >= m_util_gate_pct);
+  }
 
   UInt64 m_vld_gap_le2 = 0;      // 間隔 <=2(密)
   UInt64 m_vld_gap_3to8 = 0;     // 3..8
