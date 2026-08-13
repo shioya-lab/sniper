@@ -2,6 +2,7 @@
 #define __MEMORY_DEPENDENCIES_H
 
 #include <string>
+#include <unordered_map>
 #include "fixed_types.h"
 #include "circular_queue.h"
 #include "dynamic_micro_op.h"
@@ -26,6 +27,35 @@ class MemoryDependencies
    UInt64 m_num_vldq_conflict_check = 0;
    UInt64 m_num_vldq_conflict = 0;
    UInt64 m_num_vldq_conflict_false_positive = 0;
+
+   // (2026-08-03) gather幅別 FP 計装: 1命令(=1 VLDQエントリ)が bloom に挿入した要素数(幅W)
+   //   ごとに check / false-positive を集計。命令境界(isFirst)で直前命令ぶんを確定(flush)。
+   //   幅W = isFirst クリアから次クリアまでの Register 呼び出し回数 = 1命令のメモリアクセス数。
+   static const unsigned BLOOM_WIDTH_MAX = 64;   // これを超える幅は BLOOM_WIDTH_MAX に丸め(overflow)
+   UInt64   m_bloom_check_by_width[BLOOM_WIDTH_MAX + 1] = {0};
+   UInt64   m_bloom_fp_by_width[BLOOM_WIDTH_MAX + 1] = {0};
+   unsigned m_cur_bloom_width = 0;    // 集計中命令が挿入した要素数
+   UInt64   m_cur_bloom_checks = 0;   // 同 check 数
+   UInt64   m_cur_bloom_fp = 0;       // 同 false-positive 数
+   void flushBloomWidthHistogram();   // 直前命令の累積を幅バケットへ確定しリセット
+
+   // (2026-08-04) FP の load-PC 集中度計測: PC別の check/fp を集計し、デストラクタで
+   //   vldq_fp_by_pc.csv にダンプ(全区間・単一コア想定)。predictor 予測可能性の見積り用。
+   std::unordered_map<uint64_t, uint64_t> m_check_by_pc;
+   std::unordered_map<uint64_t, uint64_t> m_fp_by_pc;
+   std::unordered_map<uint64_t, String> m_disasm_by_pc;
+   void dumpFpByPc();
+   void resetFpByPc() { m_check_by_pc.clear(); m_fp_by_pc.clear(); m_disasm_by_pc.clear(); }
+
+   public:
+   // ROI_BEGIN でリセット→ROI_END でダンプ = ROI区間限定の PC別 FP 集中度
+   static SInt64 hookRoiBeginFp(UInt64 object, UInt64) {
+      ((MemoryDependencies*)object)->resetFpByPc(); return 0;
+   }
+   static SInt64 hookRoiEndFp(UInt64 object, UInt64) {
+      ((MemoryDependencies*)object)->dumpFpByPc(); return 0;
+   }
+   private:
 
   struct Producer
       {

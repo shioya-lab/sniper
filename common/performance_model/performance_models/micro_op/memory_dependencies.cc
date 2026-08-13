@@ -4,9 +4,14 @@
 #include <stdint.h>
 #include <functional>
 #include <random>
+#include <algorithm>
+#include <vector>
 #include "memory_dependencies.h"
 #include "dynamic_micro_op.h"
 #include "stats.h"
+#include "itostr.h"
+#include "simulator.h"
+#include "hooks_manager.h"
 
 // ---- メモリアクセス・トレース (ヒートマップ / load-store 衝突可視化用) ----
 // 環境変数 MEMTRACE_CSV にパスを指定した時のみ出力。通常 run には無影響。
@@ -44,10 +49,33 @@ MemoryDependencies::MemoryDependencies()
    registerStatsMetric("memory_access", 0, "num_vldq_conflict",       &m_num_vldq_conflict);
    registerStatsMetric("memory_access", 0, "num_vldq_conflict_false_positive", &m_num_vldq_conflict_false_positive);
 
+   // (2026-08-03) gather幅別 FP ヒストグラム: bloom_check_w{W} / bloom_fp_w{W} (W=0..BLOOM_WIDTH_MAX)
+   for (unsigned w = 0; w <= BLOOM_WIDTH_MAX; ++w) {
+      registerStatsMetric("memory_access", 0, "bloom_check_w" + itostr(w), &m_bloom_check_by_width[w]);
+      registerStatsMetric("memory_access", 0, "bloom_fp_w" + itostr(w), &m_bloom_fp_by_width[w]);
+   }
+
+   // (2026-08-04) PC別 FP 集中度を ROI 区間で計測(begin=リセット / end=CSVダンプ)
+   Sim()->getHooksManager()->registerHook(HookType::HOOK_ROI_BEGIN, MemoryDependencies::hookRoiBeginFp, (UInt64)this);
+   Sim()->getHooksManager()->registerHook(HookType::HOOK_ROI_END, MemoryDependencies::hookRoiEndFp, (UInt64)this);
+}
+
+// (2026-08-03) 直前命令(幅 m_cur_bloom_width)の check/fp を幅バケットへ確定しリセット。
+void MemoryDependencies::flushBloomWidthHistogram()
+{
+   if (m_cur_bloom_width > 0) {
+      unsigned wi = (m_cur_bloom_width > BLOOM_WIDTH_MAX) ? BLOOM_WIDTH_MAX : m_cur_bloom_width;
+      m_bloom_check_by_width[wi] += m_cur_bloom_checks;
+      m_bloom_fp_by_width[wi]    += m_cur_bloom_fp;
+   }
+   m_cur_bloom_width  = 0;
+   m_cur_bloom_checks = 0;
+   m_cur_bloom_fp     = 0;
 }
 
 MemoryDependencies::~MemoryDependencies()
 {
+   dumpFpByPc();   // (2026-08-04) PC別 FP 集中度を CSV に吐く
 }
 
 void MemoryDependencies::mergeVLDQAddressMultiSlot(DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
@@ -589,13 +617,23 @@ void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &mic
    const unsigned K = (unsigned) m_cfg_bloom_filter_num_hashes;   // <=6
    const uint64_t comp = rotate_xorfold::prefold(physicalAddress >> m_cfg_bloom_filter_addr_lsb);
 
-   if (microOp.getMicroOp()->isFirst())
+   if (microOp.getMicroOp()->isFirst()) {
+      flushBloomWidthHistogram();   // (2026-08-03) 直前命令の幅別 check/fp を確定
       bloom_filter_list.clear();
+   }
 
    for (unsigned i = 0; i < K; ++i)
       bloom_filter_list.insert(rotchunk_xorfold::hash_i(comp, i, N));
 
    m_num_vldq_conflict_check++;
+   ++m_cur_bloom_width;    // (2026-08-03) この要素アクセスを現命令の幅に計上
+   ++m_cur_bloom_checks;
+
+   // (2026-08-04) load-PC 別の check/fp 集計(predictor 予測可能性の見積り)
+   const uint64_t _pc = microOp.getMicroOp()->getInstruction()->getAddress();
+   m_check_by_pc[_pc]++;
+   if (m_disasm_by_pc.find(_pc) == m_disasm_by_pc.end())
+      m_disasm_by_pc[_pc] = microOp.getMicroOp()->getInstruction()->getDisassembly();
 
    for (int idx = producers.size() - 1; idx >= 0; --idx) {
       const uint64_t st_comp = rotate_xorfold::prefold(producers.at(idx).address >> m_cfg_bloom_filter_addr_lsb);
@@ -611,11 +649,34 @@ void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &mic
          m_num_vldq_conflict++;
          uint64_t found_st_idx;
          uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
-         if (producerSequenceNumber == INVALID_SEQNR)   // exact では重ならない = false positive
+         if (producerSequenceNumber == INVALID_SEQNR) {  // exact では重ならない = false positive
             m_num_vldq_conflict_false_positive++;
+            ++m_cur_bloom_fp;   // (2026-08-03) 現命令(幅)の false positive を計上
+            m_fp_by_pc[_pc]++;  // (2026-08-04) PC別 FP
+         }
          return;
       }
    }
+}
+
+// (2026-08-04) PC別 check/fp を CSV ダンプ(全区間累積・単一コア想定)。FP降順。
+void MemoryDependencies::dumpFpByPc()
+{
+   if (m_fp_by_pc.empty() && m_check_by_pc.empty()) return;
+   FILE *fp = std::fopen("vldq_fp_by_pc.csv", "w");
+   if (!fp) return;
+   std::fprintf(fp, "pc,checks,fps,fp_rate_pct,disasm\n");
+   std::vector<std::pair<uint64_t, uint64_t>> v(m_fp_by_pc.begin(), m_fp_by_pc.end());
+   std::sort(v.begin(), v.end(), [](const std::pair<uint64_t, uint64_t> &a,
+                                    const std::pair<uint64_t, uint64_t> &b){ return a.second > b.second; });
+   for (const auto &kv : v) {
+      uint64_t pc = kv.first, fps = kv.second;
+      uint64_t ck = m_check_by_pc.count(pc) ? m_check_by_pc[pc] : 0;
+      double rate = ck ? 100.0 * fps / ck : 0.0;
+      String dis = m_disasm_by_pc.count(pc) ? m_disasm_by_pc[pc] : String("");
+      std::fprintf(fp, "0x%08lx,%lu,%lu,%.4f,%s\n", pc, ck, fps, rate, dis.c_str());
+   }
+   std::fclose(fp);
 }
 
 // tabulation-hash Bloom Filter によるベクトルロードのメモリ依存判定。
