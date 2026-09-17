@@ -109,6 +109,19 @@ int pluginReadRegister(void* reg, GByteArray* buf)
    return qemu_plugin_read_register(reg, buf);
 }
 
+bool pluginReadMemory(uint64_t addr, GByteArray* buf, size_t len)
+{
+#if defined(QEMU_PLUGIN_VERSION) && QEMU_PLUGIN_VERSION >= 3
+   /* v3+ (QEMU 9.1 and later) provides virtual-address memory reads. The
+      instruction execution callback runs before the instruction executes, so
+      for a load this returns the value the load is about to read. */
+   return qemu_plugin_read_memory_vaddr(addr, buf, len);
+#else
+   (void)addr; (void)buf; (void)len;
+   return false;
+#endif
+}
+
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,

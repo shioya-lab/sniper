@@ -48,6 +48,9 @@ namespace Sift
          ~Writer();
          void End();
          void Instruction(uint64_t addr, uint8_t size, uint8_t num_addresses, uint64_t addresses[], bool is_branch, bool taken, bool is_predicate, bool executed);
+         // Optional: values of the next instruction's memory operands. Must be called
+         // immediately before the matching Instruction() call.
+         void MemoryValues(uint16_t count, const MemoryValue values[]);
          Mode InstructionCount(uint32_t icount);
          void CacheOnly(uint8_t icount, CacheOnlyType type, uint64_t eip, uint64_t address);
          void Output(uint8_t fd, const char *data, uint32_t size);

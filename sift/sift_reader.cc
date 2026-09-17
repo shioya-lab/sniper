@@ -46,6 +46,7 @@ Sift::Reader::Reader(const char *filename, const char *response_filename, uint32
    , m_id(id)
    , m_trace_has_pa(false)
    , m_seen_end(false)
+   , m_pending_num_values(0)
    , m_last_sinst(NULL)
    , m_isa(0)
 {
@@ -242,6 +243,17 @@ bool Sift::Reader::Read(Instruction &inst)
                   size_left -= read_amount;
                   address = base_addr + ICACHE_SIZE;
                }
+               break;
+            }
+            case RecOtherMemoryValue:
+            {
+               // Values for the memory operands of the *next* instruction record.
+               uint16_t count = 0;
+               input->read(reinterpret_cast<char*>(&count), sizeof(uint16_t));
+               assert(rec.Other.size == sizeof(uint16_t) + count * sizeof(MemoryValue));
+               assert(count <= MAX_DYNAMIC_ADDRESSES);
+               input->read(reinterpret_cast<char*>(m_pending_values), count * sizeof(MemoryValue));
+               m_pending_num_values = count;
                break;
             }
             case RecOtherLogical2Physical:
@@ -533,6 +545,28 @@ bool Sift::Reader::Read(Instruction &inst)
 
       for(int i = 0; i < inst.num_addresses; ++i)
          input->read(reinterpret_cast<char*>(&inst.addresses[i]), sizeof(uint64_t));
+
+      // Attach the memory operand values recorded just before this instruction.
+      // value_size[] must be cleared for every instruction, otherwise operands
+      // without a value (stores, or traces recorded without values) would keep
+      // the previous instruction's entries.
+      inst.num_values = 0;
+      for(int i = 0; i < inst.num_addresses; ++i)
+         inst.value_size[i] = 0;
+      if (m_pending_num_values)
+      {
+         for(uint16_t i = 0; i < m_pending_num_values; ++i)
+         {
+            const MemoryValue &v = m_pending_values[i];
+            if (v.idx < inst.num_addresses)
+            {
+               inst.values[v.idx] = v.value;
+               inst.value_size[v.idx] = v.size;
+               inst.num_values++;
+            }
+         }
+         m_pending_num_values = 0;
+      }
 
       inst.sinst = getStaticInstruction(addr, size);
 

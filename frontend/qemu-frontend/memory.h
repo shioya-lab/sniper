@@ -77,6 +77,55 @@ class RiscvVector final
    uint64_t m_index = UINT64_MAX;
 };
 
+// Access size of a scalar load, or 0 if the opcode is not a load. Used to record
+// load values into the trace; stores are skipped (their pre-execution content is
+// not what the program reads).
+static inline uint8_t riscvScalarLoadSize(uint32_t op)
+{
+   switch (op)
+   {
+      case rv_op_lb:
+      case rv_op_lbu:
+         return 1;
+      case rv_op_lh:
+      case rv_op_lhu:
+         return 2;
+      case rv_op_lw:
+      case rv_op_lwu:
+      case rv_op_flw:
+      case rv_op_lr_w:
+         return 4;
+      case rv_op_ld:
+      case rv_op_fld:
+      case rv_op_lr_d:
+         return 8;
+      default:
+         return 0;
+   }
+}
+
+// True for vector loads (vle/vlse/vluxei/vloxei/vlNre/vlseg). Vector stores share
+// the switch cases below, so they are told apart by opcode here.
+static inline bool riscvIsVectorLoad(uint32_t op)
+{
+   switch (op)
+   {
+      case rv_op_vle8_v:  case rv_op_vle16_v:  case rv_op_vle32_v:  case rv_op_vle64_v:
+      case rv_op_vle8ff_v: case rv_op_vle16ff_v: case rv_op_vle32ff_v: case rv_op_vle64ff_v:
+      case rv_op_vlse8_v: case rv_op_vlse16_v: case rv_op_vlse32_v: case rv_op_vlse64_v:
+      case rv_op_vluxei8_v: case rv_op_vluxei16_v: case rv_op_vluxei32_v: case rv_op_vluxei64_v:
+      case rv_op_vloxei8_v: case rv_op_vloxei16_v: case rv_op_vloxei32_v: case rv_op_vloxei64_v:
+      case rv_op_vl1re8_v: case rv_op_vl1re16_v: case rv_op_vl1re32_v: case rv_op_vl1re64_v:
+      case rv_op_vl2re8_v: case rv_op_vl2re16_v: case rv_op_vl2re32_v: case rv_op_vl2re64_v:
+      case rv_op_vl4re8_v: case rv_op_vl4re16_v: case rv_op_vl4re32_v: case rv_op_vl4re64_v:
+      case rv_op_vl8re8_v: case rv_op_vl8re16_v: case rv_op_vl8re32_v: case rv_op_vl8re64_v:
+      case rv_op_vlseg4e32_v: case rv_op_vlseg8e32_v:
+         return true;
+      default:
+         return false;
+   }
+}
+
 template<typename T>
 class RiscvMemory final : public Memory
 {
@@ -101,14 +150,14 @@ class RiscvMemory final : public Memory
           rv_inst_format[dec.op] == rv_fmt_frs2_offset_rs1)
       {
          m_buffers[0].read(regs[dec.rs1]);
-         T::handleMemory(threadid, dec.imm + m_buffers[0].le64());
+         record(threadid, dec.imm + m_buffers[0].le64(), riscvScalarLoadSize(dec.op));
          return 1;
       }
 
       if (rv_inst_format[dec.op] == rv_fmt_aqrl_rd_rs2_rs1)
       {
          m_buffers[0].read(regs[dec.rs1]);
-         T::handleMemory(threadid, m_buffers[0].le64());
+         record(threadid, m_buffers[0].le64(), riscvScalarLoadSize(dec.op));
          return 1;
       }
 
@@ -258,6 +307,17 @@ class RiscvMemory final : public Memory
    }
 
    private:
+   // Records one memory operand address, plus its value when it is a load and
+   // value tracing is enabled (load_size == 0 means "not a load")
+   static void record(unsigned int threadid, uint64_t address, uint8_t load_size)
+   {
+      T::handleMemory(threadid, address);
+      if (load_size)
+      {
+         T::handleMemoryValue(threadid, address, load_size);
+      }
+   }
+
    static uint64_t readVlenb(const GArray* regs, RegisterBuffer& buffer)
    {
       auto reg = pluginFindRegister(regs, "vlenb", "org.gnu.gdb.riscv.csr");
@@ -274,6 +334,7 @@ class RiscvMemory final : public Memory
                     const riscv::decode& dec, uint64_t nf,
                     uint64_t width, uint64_t stride)
    {
+      const uint8_t load_size = riscvIsVectorLoad(dec.op) ? static_cast<uint8_t>(width) : 0;
       m_buffers[0].read(regs[dec.rs1]);
       auto base = m_buffers[0].le64();
       m_buffers[0].read(m_vl);
@@ -299,7 +360,7 @@ class RiscvMemory final : public Memory
 
          for (uint64_t f = 0; f < nf; f++)
          {
-            T::handleMemory(threadid, base + e * stride + f * width);
+            record(threadid, base + e * stride + f * width, load_size);
             num_addresses++;
          }
       }
@@ -319,6 +380,9 @@ class RiscvMemory final : public Memory
       auto vl = m_buffers[0].le64();
       RiscvVector maskv(regs, m_buffers[0], 0);
       RiscvVector indexv(regs, m_buffers[1], dec.rs2);
+      // For indexed accesses 'width' is the index element width; the data element
+      // size is 1 << vsew
+      const uint8_t load_size = riscvIsVectorLoad(dec.op) ? static_cast<uint8_t>(1 << vsew) : 0;
       uint32_t num_addresses = 0;
       uint8_t mask = 0;
 
@@ -341,7 +405,7 @@ class RiscvMemory final : public Memory
 
          for (uint64_t f = 0; f < nf; f++)
          {
-            T::handleMemory(threadid, base + index + (f << vsew));
+            record(threadid, base + index + (f << vsew), load_size);
             num_addresses++;
          }
       }
@@ -359,10 +423,11 @@ class RiscvMemory final : public Memory
       auto vstart = m_buffers[0].le64();
       auto ne = m_vlenb / width * nf;
       auto num_addresses = ne - vstart;
+      const uint8_t load_size = riscvIsVectorLoad(dec.op) ? static_cast<uint8_t>(width) : 0;
 
       while (vstart < ne)
       {
-         T::handleMemory(threadid, base + vstart * width);
+         record(threadid, base + vstart * width, load_size);
          vstart++;
       }
 

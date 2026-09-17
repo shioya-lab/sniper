@@ -92,6 +92,13 @@ int main(int argc, char* argv[])
                printf(" %016lx", inst.addresses[i]);
             printf("\n");
          }
+         if (inst.num_values > 0) {
+            printf("                 -- val");
+            for(int i = 0; i < inst.num_addresses; ++i)
+               if (inst.value_size[i])
+                  printf(" [%d]=%0*lx/%db", i, 2 * inst.value_size[i], inst.values[i], 8 * inst.value_size[i]);
+            printf("\n");
+         }
          if (inst.is_branch)
             printf("                 -- %s\n", inst.taken ? "taken" : "not taken");
          if (inst.is_predicate)

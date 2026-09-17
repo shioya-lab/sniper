@@ -13,6 +13,9 @@ GArray* pluginGetRegisters(void);
 void* pluginFindRegister(const GArray* registers, const char* name,
                          const char* feature);
 int pluginReadRegister(void* reg, GByteArray* buf);
+// Reads len bytes of guest memory at virtual address addr into buf.
+// Returns true on success. Used to record load values into the SIFT trace.
+bool pluginReadMemory(uint64_t addr, GByteArray* buf, size_t len);
 
 void* allocateTb(size_t size);
 void* decode(void* tb, size_t index,

@@ -19,6 +19,9 @@ typedef struct
   Sift::Writer* output;
   uint64_t dyn_addresses[Sift::MAX_DYNAMIC_ADDRESSES];
   uint32_t num_dyn_addresses;
+  // Values of load operands, recorded only when value tracing is enabled
+  Sift::MemoryValue dyn_values[Sift::MAX_DYNAMIC_ADDRESSES];
+  uint32_t num_dyn_values;
   Bbv* bbv;
   uint64_t thread_num;
   addr_t bbv_base;

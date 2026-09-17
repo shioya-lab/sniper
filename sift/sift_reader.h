@@ -37,6 +37,12 @@ namespace Sift
       bool is_predicate;
       bool executed;
       int isa;
+      // Optional memory operand values (RecOtherMemoryValue). num_values == 0 for
+      // traces recorded without value support. values[]/value_size[] are indexed
+      // the same way as addresses[]; entries not covered have value_size == 0.
+      uint16_t num_values;
+      uint64_t values[MAX_DYNAMIC_ADDRESSES];
+      uint8_t value_size[MAX_DYNAMIC_ADDRESSES];
    } Instruction;
 
    class Reader
@@ -92,6 +98,8 @@ namespace Sift
 
          bool m_trace_has_pa;
          bool m_seen_end;
+         uint16_t m_pending_num_values;
+         MemoryValue m_pending_values[MAX_DYNAMIC_ADDRESSES];
          const StaticInstruction *m_last_sinst;
          
          int m_isa;

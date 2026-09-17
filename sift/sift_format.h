@@ -115,8 +115,23 @@ namespace Sift
       RecOtherInstructionCount,
       RecOtherCacheOnly,
       RecOtherISAChange,
+      // Optional per-instruction memory operand values (DMP prefetcher support).
+      // Emitted *before* the instruction record it belongs to. Readers that do not
+      // know this type skip it (see Sift::Reader::Read default case), so traces
+      // carrying values stay readable by older Sniper builds.
+      RecOtherMemoryValue,
       RecOtherEnd = 0xff,
    } RecOtherType;
+
+   // Payload of RecOtherMemoryValue: uint16_t count, followed by count entries.
+   // 'idx' is the index into the following instruction's addresses[] array
+   // (16-bit: a vector gather can carry up to MAX_DYNAMIC_ADDRESSES operands).
+   typedef struct
+   {
+      uint16_t idx;
+      uint8_t size;      //< Access size in bytes, 1-8
+      uint64_t value;    //< Zero-extended little-endian value at that address
+   } __attribute__ ((__packed__)) MemoryValue;
 
    typedef enum {
       EmuTypeRdtsc,

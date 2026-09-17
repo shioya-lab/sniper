@@ -285,6 +285,52 @@ class QemuFrontend final : public Frontend<QemuFrontend>
       sendInstruction(threadid, nullptr);
    }
 
+   // Value tracing (SNIPER_SIFT_MEM_VALUES=1): record what a load reads, for the
+   // address handleMemory() added last. Hides Frontend<T>'s declaration; memory.h
+   // calls it as T::handleMemoryValue().
+   static bool valueTracingEnabled()
+   {
+      static const bool enabled = []()
+      {
+         const char *env = getenv("SNIPER_SIFT_MEM_VALUES");
+         return env && env[0] && env[0] != '0';
+      }();
+      return enabled;
+   }
+
+   static void handleMemoryValue(threadid_t threadid, addr_t address, uint8_t size)
+   {
+      if (!valueTracingEnabled())
+         return;
+      // Same guard as handleMemory(): still called after ROI end
+      if (!m_thread_data[threadid].output)
+         return;
+      if (size == 0 || size > sizeof(uint64_t))
+         return;
+
+      uint32_t num_addresses = m_thread_data[threadid].num_dyn_addresses;
+      if (num_addresses == 0)
+         return;
+      uint32_t num_values = m_thread_data[threadid].num_dyn_values;
+      if (num_values >= Sift::MAX_DYNAMIC_ADDRESSES)
+         return;
+
+      static GByteArray *buffer = g_byte_array_new();
+      g_byte_array_set_size(buffer, 0);
+      if (!pluginReadMemory(address, buffer, size) || buffer->len < size)
+         return;
+
+      uint64_t value = 0;
+      for (uint8_t i = 0; i < size; i++)
+         value |= static_cast<uint64_t>(buffer->data[i]) << (i * 8);
+
+      Sift::MemoryValue &entry = m_thread_data[threadid].dyn_values[num_values];
+      entry.idx = num_addresses - 1;
+      entry.size = size;
+      entry.value = value;
+      m_thread_data[threadid].num_dyn_values = num_values + 1;
+   }
+
    private:
    struct Execution final
    {

@@ -51,6 +51,7 @@ void FrontendCallbacks <T>::sendInstruction(threadid_t threadid, addr_t addr, ui
   {
     std::cerr << "Output still not open for Threadid:" << threadid << std::endl;
     m_thread_data[threadid].num_dyn_addresses = 0;
+    m_thread_data[threadid].num_dyn_values = 0;
     return;
   }
   //std::cerr << "Threadid:" << threadid << std::endl;
@@ -83,6 +84,13 @@ void FrontendCallbacks <T>::sendInstruction(threadid_t threadid, addr_t addr, ui
   }*/
   
   FrontendCallbacks<T>::__sendInstructionSpecialized(threadid, num_addresses, isbefore);
+  // Load values (if recorded) go out first, so the reader can attach them to the
+  // instruction record that follows
+  if (m_thread_data[threadid].num_dyn_values)
+  {
+    m_thread_data[threadid].output->MemoryValues(m_thread_data[threadid].num_dyn_values, m_thread_data[threadid].dyn_values);
+    m_thread_data[threadid].num_dyn_values = 0;
+  }
   m_thread_data[threadid].output->Instruction(addr, size, num_addresses, m_thread_data[threadid].dyn_addresses, is_branch, taken, is_predicate, executing);
   //std::cerr << threadid << "  Instruction sent" << std::endl;
   m_thread_data[threadid].num_dyn_addresses = 0;
@@ -118,6 +126,7 @@ void FrontendCallbacks <T>::changeISA(threadid_t threadid, int new_isa)
   {
     std::cerr << "Output still not open for Threadid:" << threadid << std::endl;
     m_thread_data[threadid].num_dyn_addresses = 0;
+    m_thread_data[threadid].num_dyn_values = 0;
     return;
   }
   

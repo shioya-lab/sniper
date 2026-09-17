@@ -179,6 +179,24 @@ Sift::Writer::~Writer()
    #endif
 }
 
+void Sift::Writer::MemoryValues(uint16_t count, const MemoryValue values[])
+{
+   if (!output || count == 0)
+   {
+      return;
+   }
+
+   sift_assert(count <= MAX_DYNAMIC_ADDRESSES);
+
+   Record rec;
+   rec.Other.zero = 0;
+   rec.Other.type = RecOtherMemoryValue;
+   rec.Other.size = sizeof(uint16_t) + count * sizeof(MemoryValue);
+   output->write(reinterpret_cast<char*>(&rec), sizeof(rec.Other));
+   output->write(reinterpret_cast<char*>(&count), sizeof(uint16_t));
+   output->write(reinterpret_cast<const char*>(values), count * sizeof(MemoryValue));
+}
+
 void Sift::Writer::Instruction(uint64_t addr, uint8_t size, uint8_t num_addresses, uint64_t addresses[], bool is_branch, bool taken, bool is_predicate, bool executed)
 {
    sift_assert(size < 16);
