@@ -51,10 +51,11 @@ class DmpPrefetcher : public Prefetcher
       {
          IntPtr pc;
          IntPtr last_address;
+         IntPtr last_prefetched_line;   // avoid re-issuing for every element of a line
          SInt64 stride;
          UInt32 confidence;
          bool valid;
-         StrideEntry() : pc(0), last_address(0), stride(0), confidence(0), valid(false) {}
+         StrideEntry() : pc(0), last_address(0), last_prefetched_line(0), stride(0), confidence(0), valid(false) {}
       };
 
       // --- Index Queue: PCs that may produce indices ---

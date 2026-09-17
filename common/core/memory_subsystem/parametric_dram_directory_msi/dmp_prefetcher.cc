@@ -135,6 +135,7 @@ void DmpPrefetcher::updateStride(IntPtr pc, IntPtr address, std::vector<IntPtr> 
       e.valid = true;
       e.pc = pc;
       e.last_address = address;
+      e.last_prefetched_line = 0;
       e.stride = 0;
       e.confidence = 0;
       return;
@@ -164,6 +165,13 @@ void DmpPrefetcher::updateStride(IntPtr pc, IntPtr address, std::vector<IntPtr> 
    // A PC with a steady stride is a stream: the head of an indirection chain
    addIndexPc(pc);
 
+   // Issue once per cache line, not once per element: a 4-byte stride would
+   // otherwise re-request the same lines sixteen times over.
+   IntPtr current_line = address & ~((IntPtr)LINE_SIZE - 1);
+   if (current_line == e.last_prefetched_line)
+      return;
+   e.last_prefetched_line = current_line;
+
    // Prefetch ahead in the index stream. These lines are what the indirect
    // detection later reads index values from.
    SInt32 irt_id = -1;
@@ -174,10 +182,15 @@ void DmpPrefetcher::updateStride(IntPtr pc, IntPtr address, std::vector<IntPtr> 
          break;
       }
 
+   // Look ahead in whole cache lines: with a 4-byte stride, "address + 4" is the
+   // line we are already reading, which would prefetch nothing.
+   SInt64 step = e.stride;
+   if (step > -(SInt64)LINE_SIZE && step < (SInt64)LINE_SIZE)
+      step = (step > 0) ? (SInt64)LINE_SIZE : -(SInt64)LINE_SIZE;
+
    for (UInt32 d = 1; d <= m_stride_degree; d++)
    {
-      IntPtr target = address + d * e.stride;
-      IntPtr line = target & ~((IntPtr)LINE_SIZE - 1);
+      IntPtr line = (IntPtr)((SInt64)current_line + (SInt64)d * step) & ~((IntPtr)LINE_SIZE - 1);
       prefetches.push_back(line);
       m_stride_issued++;
       recordIndexPrefetch(line, irt_id);
