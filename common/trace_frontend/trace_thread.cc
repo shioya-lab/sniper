@@ -18,6 +18,7 @@
 #include "routine_tracer.h"
 #include "sim_api.h"
 #include "micro_op.h"
+#include "shadow_memory.h"
 
 #include "stats.h"
 
@@ -52,6 +53,12 @@ TraceThread::TraceThread(Thread *thread, SubsecondTime time_start, String tracef
    , m_vec_lmul_idx(0)
    , m_stopped(false)
 {
+
+   // The DMP prefetcher reads index array contents at prefetch completion time,
+   // which is ahead of where the trace shows those loads. Recover the contents
+   // with one pre-pass over the trace file.
+   if (Sim()->getCfg()->getBoolDefault("perf_model/shadow_memory/enabled", false))
+      ShadowMemory::getInstance()->prescanTrace(tracefile);
 
    m_trace.setHandleInstructionCountFunc(TraceThread::__handleInstructionCountFunc, this);
    m_trace.setHandleCacheOnlyFunc(TraceThread::__handleCacheOnlyFunc, this);

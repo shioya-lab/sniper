@@ -802,6 +802,9 @@ CacheCntlr::trainPrefetcher(IntPtr address, Core::mem_op_t mem_op_type, bool cac
 
    ScopedLock sl(getLock());
 
+   // The prefetcher sees every demand access, not only the ones it trains on
+   m_master->m_prefetcher->notifyAccess(address, mem_op_type, cache_hit, access_pc, uop_idx, t_issue);
+
    std::vector<IntPtr> prefetchList;
 
    bool prefetcherTrained;
@@ -823,6 +826,15 @@ CacheCntlr::trainPrefetcher(IntPtr address, Core::mem_op_t mem_op_type, bool cac
    }
 
    // Only do prefetches on misses, or on hits to lines previously brought in by the prefetcher (if enabled)
+   // Indirect targets the prefetcher built from an arrived index line
+   {
+      std::vector<IntPtr> pending = m_master->m_prefetcher->takePendingPrefetches(t_issue);
+      for (std::vector<IntPtr>::iterator it = pending.begin(); it != pending.end(); ++it)
+         prefetchList.push_back(*it);
+      if (!pending.empty())
+         prefetcherTrained = true;
+   }
+
    if (prefetcherTrained && (do_vec_prefetch ||
                              (!cache_hit && !l1d_pref_keep) ||
                              (m_prefetch_on_prefetch_hit && prefetch_hit)))
@@ -1002,6 +1014,14 @@ CacheCntlr::doPrefetch(SubsecondTime core_time, IntPtr prefetch_address, Subseco
       getMemoryManager()->getCore()->prefetch_arrive_list.insert(std::make_pair(global_id, t_prefetch_end.getNS()));
 
       // fprintf (getMemoryManager()->getCore()->getKanataFp(), "E\t%ld\t%d\tP\n",              global_id, 0);
+   }
+
+   if (m_master->m_prefetcher)
+   {
+      // The prefetched line is available from here on; an indirect prefetcher
+      // may now use its contents to build the next level of the chain
+      m_master->m_prefetcher->notifyPrefetchComplete(prefetch_address,
+         getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD));
    }
 
    getShmemPerfModel()->setElapsedTime(ShmemPerfModel::_USER_THREAD, t_before); // Ignore changes to time made by the prefetch call

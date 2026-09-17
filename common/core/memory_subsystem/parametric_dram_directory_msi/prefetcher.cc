@@ -8,6 +8,7 @@
 #include "ghb_prefetcher.h"
 #include "vec_prefetcher.h"
 #include "a53prefetcher.h"
+#include "dmp_prefetcher.h"
 
 Prefetcher* Prefetcher::createPrefetcher(String type, String configName, core_id_t core_id, UInt32 shared_cores)
 {
@@ -25,6 +26,8 @@ Prefetcher* Prefetcher::createPrefetcher(String type, String configName, core_id
        return new A53Prefetcher(configName, core_id);
    else if (type == "vec_pref")
      return new VecPrefetcher(configName, core_id, shared_cores);
+   else if (type == "dmp")
+     return new DmpPrefetcher(configName, core_id, shared_cores);
 
    LOG_PRINT_ERROR("Invalid prefetcher type %s", type.c_str());
 }
