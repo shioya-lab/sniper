@@ -63,6 +63,20 @@ void ShadowMemory::prescanTrace(const String &filename)
    while (reader.Read(inst))
    {
       icount++;
+
+      // A trace recorded without values would otherwise fill the map with
+      // millions of "unstable" entries for no benefit: give up early.
+      if (icount == 1000000 && values == 0)
+      {
+         m_values.clear();
+         m_num_stable = 0;
+         m_num_unstable = 0;
+         printf("[SHADOWMEM] %s: no load values in the first %" PRId64 " instructions, skipping"
+                " (regenerate the trace with SNIPER_SIFT_MEM_VALUES=1 to enable DMP)\n",
+                name.c_str(), icount);
+         fflush(stdout);
+         return;
+      }
       for (int i = 0; i < inst.num_addresses; ++i)
       {
          if (inst.value_size[i])
