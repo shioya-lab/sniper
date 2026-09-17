@@ -826,13 +826,34 @@ CacheCntlr::trainPrefetcher(IntPtr address, Core::mem_op_t mem_op_type, bool cac
    }
 
    // Only do prefetches on misses, or on hits to lines previously brought in by the prefetcher (if enabled)
-   // Indirect targets the prefetcher built from an arrived index line
+   // Prefetches the prefetcher produced outside of getNextAddress()
    {
       std::vector<IntPtr> pending = m_master->m_prefetcher->takePendingPrefetches(t_issue);
       for (std::vector<IntPtr>::iterator it = pending.begin(); it != pending.end(); ++it)
          prefetchList.push_back(*it);
       if (!pending.empty())
          prefetcherTrained = true;
+
+      // Indirect targets go into the next level (DMP prefetches them into the
+      // L2 so that they do not evict L1 lines)
+      std::vector<IntPtr> next_level = m_master->m_prefetcher->takeNextLevelPrefetches(t_issue);
+      if (!next_level.empty() && m_next_cache_cntlr)
+      {
+         ScopedLock sl_next(m_next_cache_cntlr->getLock());
+         if (m_next_cache_cntlr->m_master->m_prefetch_next == SubsecondTime::Zero())
+            m_next_cache_cntlr->m_master->m_prefetch_next = t_issue;
+         for (std::vector<IntPtr>::iterator it = next_level.begin(); it != next_level.end(); ++it)
+         {
+            if (m_next_cache_cntlr->operationPermissibleinCache(*it, Core::READ))
+               continue;
+            std::deque<IntPtr> &list = m_next_cache_cntlr->m_master->m_prefetch_list;
+            if (std::find(list.begin(), list.end(), *it) != list.end())
+               continue;
+            if (list.size() >= PREFETCH_MAX_QUEUE_LENGTH)
+               list.pop_front();
+            list.push_back(*it);
+         }
+      }
    }
 
    if (prefetcherTrained && (do_vec_prefetch ||

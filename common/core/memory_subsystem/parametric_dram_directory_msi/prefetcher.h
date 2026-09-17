@@ -29,6 +29,10 @@ class Prefetcher
       // (the indirect targets built from an arrived index line). Drained by the
       // cache controller and emptied by the call.
       virtual std::vector<IntPtr> takePendingPrefetches(SubsecondTime t_now) { return std::vector<IntPtr>(); }
+
+      // Addresses to fetch into the *next* cache level instead of this one. DMP
+      // puts its indirect targets in the L2 so they do not evict L1 lines.
+      virtual std::vector<IntPtr> takeNextLevelPrefetches(SubsecondTime t_now) { return std::vector<IntPtr>(); }
 };
 
 #endif // PREFETCHER_H
