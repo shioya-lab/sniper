@@ -262,7 +262,11 @@ void RISCVDecoder::decode(DecodedInst * inst)
   memcpy(&r_inst, inst->get_code(), 8);  // TODO: num_bytes from sift
 
   riscv::decode_inst_rv64(dec, r_inst);
-  decode_inst_type(dec, r_inst);
+  // NOTE: decode_inst_rv64() already decodes the operand fields and then swaps
+  // op/codec for compressed instructions. Re-running decode_inst_type() here
+  // would re-extract operands from the 16-bit encoding using the decompressed
+  // 32-bit codec, producing garbage rs1/imm (and thus garbage addresses) for
+  // every compressed memory instruction.
   decode_pseudo_inst(dec);
 
   ((RISCVDecodedInst *)inst)->set_rv8_dec(dec);
