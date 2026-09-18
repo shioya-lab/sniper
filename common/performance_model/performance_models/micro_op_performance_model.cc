@@ -1,4 +1,5 @@
 #include "core.h"
+#include "memory_manager_base.h"
 #include "log.h"
 #include "core_model.h"
 #include "micro_op_performance_model.h"
@@ -322,6 +323,11 @@ void MicroOpPerformanceModel::handleInstruction(DynamicInstruction *dynins)
                {
                   // fprintf (stderr, "cache line merged. Addr = %08lx, cache_line = %08lx\n",
                   //         info.addr, cache_line);
+                  // The cache will not see this element, but an indirect-access
+                  // prefetcher must: it pairs an index vector load's values with
+                  // the gather's addresses element by element.
+                  getCore()->getMemoryManager()->notifyPrefetcherElementAccess(
+                     dynins->instruction->getAddress(), info.addr, Core::READ);
                   m_current_uops[load_index]->squash(&m_current_uops);
                   do_squashing = true;
                } else {

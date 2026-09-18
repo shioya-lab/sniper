@@ -87,6 +87,8 @@ class DmpPrefetcher : public Prefetcher
          bool have_index_value;
          UInt8 index_size;
          std::deque<SInt64> index_diffs;
+         IntPtr last_index_line;        // vector loads are seen once per line
+         bool have_index_line;
 
          // Target Table
          IntPtr last_target_address;     // last address kept (range filtered)
@@ -178,6 +180,9 @@ class DmpPrefetcher : public Prefetcher
       const UInt64 m_session_budget;
       const bool m_debug_next_line;
       const bool m_debug;
+      const UInt64 m_debug_pc;
+      bool m_dbg_seen_stride = false;
+      UInt32 m_dbg_match_prints = 0;
 
       std::vector<StrideEntry> m_stride;
       std::vector<IqEntry> m_iq;

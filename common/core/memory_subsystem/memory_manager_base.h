@@ -72,6 +72,13 @@ class MemoryManagerBase
          return latency;
       }
 
+      // Element accesses that the performance model merged away (several
+      // elements of one vector access falling in the same cache line). They
+      // never reach the cache, but an indirect-access prefetcher has to see the
+      // full element stream: it pairs the values an index vector load reads
+      // with the addresses the following gather produces, one for one.
+      virtual void notifyPrefetcherElementAccess(IntPtr pc, IntPtr address, Core::mem_op_t mem_op_type) {}
+
       virtual HitWhere::where_t corePrefetchMemoryAccess (
          SubsecondTime core_time,
          MemComponent::component_t mem_component,

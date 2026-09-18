@@ -421,6 +421,11 @@ namespace ParametricDramDirectoryMSI
          Cache* getCache() { return m_master->m_cache; }
          Lock& getLock() { return m_master->m_cache_lock; }
 
+         // Element access that never reached this cache because the performance
+         // model merged it with a sibling element of the same vector access.
+         // Only the prefetcher is told; no cache state changes.
+         void notifyPrefetcherElementAccess(IntPtr pc, IntPtr address, Core::mem_op_t mem_op_type);
+
          void setPrevCacheCntlrs(CacheCntlrList& prev_cache_cntlrs);
          void setNextCacheCntlr(CacheCntlr* next_cache_cntlr) { m_next_cache_cntlr = next_cache_cntlr; }
          void createSetLocks(UInt32 cache_block_size, UInt32 num_sets, UInt32 core_offset, UInt32 num_cores) { m_master->createSetLocks(cache_block_size, num_sets, core_offset, num_cores); }

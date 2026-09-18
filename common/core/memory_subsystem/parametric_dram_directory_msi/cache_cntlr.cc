@@ -788,6 +788,19 @@ COND_MYLOG(0, address, "copyDataFromNextLevel l%d", m_mem_component);
 }
 
 void
+CacheCntlr::notifyPrefetcherElementAccess(IntPtr pc, IntPtr address, Core::mem_op_t mem_op_type)
+{
+   if (!m_master->m_prefetcher || pc == 0)
+      return;
+
+   ScopedLock sl(getLock());
+   // A merged element always targets a line a sibling element just touched, so
+   // it is a hit by construction.
+   m_master->m_prefetcher->notifyAccess(address, mem_op_type, true /* hit */, pc, 0 /* uop_idx */,
+                                        getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD));
+}
+
+void
 CacheCntlr::trainPrefetcher(IntPtr address, Core::mem_op_t mem_op_type, bool cache_hit, bool prefetch_hit, bool prefetch_own, SubsecondTime t_issue,
                             IntPtr access_pc, uint64_t uop_idx)
 {

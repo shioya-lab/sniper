@@ -414,6 +414,13 @@ MemoryManager::~MemoryManager()
       delete m_dram_directory_cntlr;
 }
 
+void
+MemoryManager::notifyPrefetcherElementAccess(IntPtr pc, IntPtr address, Core::mem_op_t mem_op_type)
+{
+   if (m_cache_cntlrs[MemComponent::L1_DCACHE])
+      m_cache_cntlrs[MemComponent::L1_DCACHE]->notifyPrefetcherElementAccess(pc, address, mem_op_type);
+}
+
 HitWhere::where_t
 MemoryManager::coreInitiateMemoryAccess(
       MemComponent::component_t mem_component,

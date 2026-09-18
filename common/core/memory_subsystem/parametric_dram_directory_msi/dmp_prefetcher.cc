@@ -39,6 +39,8 @@ void DmpPrefetcher::Session::reset()
    have_index_value = false;
    index_size = 0;
    index_diffs.clear();
+   last_index_line = 0;
+   have_index_line = false;
    last_target_address = 0;
    last_raw_address = 0;
    last_target_size = 0;
@@ -72,15 +74,22 @@ DmpPrefetcher::DmpPrefetcher(String configName, core_id_t core_id, UInt32 shared
    , m_irt_entries(cfgInt("perf_model/" + configName + "/prefetcher/dmp/irt_entries", 15))
    , m_rt_entries(cfgInt("perf_model/" + configName + "/prefetcher/dmp/rt_entries", 4))
    , m_pshr_entries(cfgInt("perf_model/" + configName + "/prefetcher/dmp/pshr_entries", 12))
-   , m_index_diff_len(cfgInt("perf_model/" + configName + "/prefetcher/dmp/index_diff_length", 8))
+   // The paper keeps 8 index differences, which assumes a scalar machine where
+   // one index load produces one value. A vector index load produces a whole
+   // register worth of them (VLEN 1024 / 64-bit = 16 per instruction, i.e. two
+   // cache lines), so an 8-entry window is already past the values the gather is
+   // consuming by the time its own window fills. Hold a vector operation's worth
+   // of history instead.
+   , m_index_diff_len(cfgInt("perf_model/" + configName + "/prefetcher/dmp/index_diff_length", 64))
    , m_target_diff_len(cfgInt("perf_model/" + configName + "/prefetcher/dmp/target_diff_length", 3))
    , m_stride_entries(cfgInt("perf_model/" + configName + "/prefetcher/dmp/stride_entries", 64))
    , m_stride_degree(cfgInt("perf_model/" + configName + "/prefetcher/dmp/stride_degree", 4))
    , m_stride_confidence(cfgInt("perf_model/" + configName + "/prefetcher/dmp/stride_confidence", 2))
    , m_max_attempts(cfgInt("perf_model/" + configName + "/prefetcher/dmp/max_attempts", 4))
-   , m_session_budget(cfgInt("perf_model/" + configName + "/prefetcher/dmp/session_budget", 20000))
+   , m_session_budget(cfgInt("perf_model/" + configName + "/prefetcher/dmp/session_budget", 200000))
    , m_debug_next_line(Sim()->getCfg()->getBoolDefault("perf_model/" + configName + "/prefetcher/dmp/debug_next_line", false))
    , m_debug(Sim()->getCfg()->getBoolDefault("perf_model/" + configName + "/prefetcher/dmp/debug", false))
+   , m_debug_pc(cfgInt("perf_model/" + configName + "/prefetcher/dmp/debug_pc", 0))
    , m_stride(m_stride_entries)
    , m_iq(m_iq_entries)
    , m_sessions(m_num_sessions)
@@ -163,6 +172,12 @@ void DmpPrefetcher::updateStride(IntPtr pc, IntPtr address, std::vector<IntPtr> 
       return;
 
    // A PC with a steady stride is a stream: the head of an indirection chain
+   if (m_debug_pc && pc == m_debug_pc && !m_dbg_seen_stride)
+   {
+      printf("[DMPPC] %lx: stride detected (%ld), added to IQ\n", pc, e.stride);
+      fflush(stdout);
+      m_dbg_seen_stride = true;
+   }
    addIndexPc(pc);
 
    // Issue once per cache line, not once per element: a 4-byte stride would
@@ -267,6 +282,11 @@ void DmpPrefetcher::scheduleDetection()
       m_sessions[s].state = Session::SELECTING;
       m_sessions[s].index_pc = m_iq[best].pc;
       m_detections_started++;
+      if (m_debug_pc && m_iq[best].pc == m_debug_pc)
+      {
+         printf("[DMPPC] %lx: detection session started (#%" PRId64 ")\n", m_debug_pc, m_detections_started);
+         fflush(stdout);
+      }
 
       if (m_debug && m_detections_started <= 40)
       {
@@ -357,6 +377,11 @@ void DmpPrefetcher::observeForSelection(Session &s, IntPtr pc, IntPtr address, b
    s.target_pc = best_pc;
    s.state = Session::COLLECTING;
    m_targets_selected++;
+   if (m_debug_pc && s.index_pc == m_debug_pc)
+   {
+      printf("[DMPPC] %lx: target selected %lx (%u misses)\n", m_debug_pc, best_pc, best_misses);
+      fflush(stdout);
+   }
    for (UInt32 i = 0; i < m_iq.size(); i++)
       if (m_iq[i].valid && m_iq[i].pc == s.index_pc)
          m_iq[i].tried++;
@@ -379,19 +404,38 @@ void DmpPrefetcher::observeForCollection(Session &s, IntPtr pc, IntPtr address)
       if (!ShadowMemory::getInstance()->lookup(address, value, size))
          return;
 
-      // repetition filter: drop repeats caused by re-executed (mispredicted) paths
-      if (s.have_index_value && value == s.last_index_value)
+      // The paper's DMP snoops the L1D *response*, i.e. a whole cache line. That
+      // matters on a vector machine: element accesses of one vector load that
+      // fall in the same line are merged into a single access here, so taking
+      // one value per access would drop 7 of every 8 indices and break the
+      // correspondence with the target's addresses. Walk the arrived line
+      // instead, once per line.
+      IntPtr line = address & ~((IntPtr)LINE_SIZE - 1);
+      if (s.have_index_line && line == s.last_index_line)
          return;
-
-      if (s.have_index_value)
-      {
-         s.index_diffs.push_back((SInt64)value - (SInt64)s.last_index_value);
-         while (s.index_diffs.size() > m_index_diff_len)
-            s.index_diffs.pop_front();
-      }
-      s.last_index_value = value;
+      s.last_index_line = line;
+      s.have_index_line = true;
       s.index_size = size;
-      s.have_index_value = true;
+
+      for (UInt32 offset = 0; offset + size <= LINE_SIZE; offset += size)
+      {
+         UInt64 element = 0;
+         if (!ShadowMemory::getInstance()->lookup(line + offset, size, element))
+            continue;
+
+         // repetition filter: drop repeats caused by re-executed (mispredicted) paths
+         if (s.have_index_value && element == s.last_index_value)
+            continue;
+
+         if (s.have_index_value)
+         {
+            s.index_diffs.push_back((SInt64)element - (SInt64)s.last_index_value);
+            while (s.index_diffs.size() > m_index_diff_len)
+               s.index_diffs.pop_front();
+         }
+         s.last_index_value = element;
+         s.have_index_value = true;
+      }
       return;
    }
 
@@ -452,6 +496,20 @@ void DmpPrefetcher::observeForCollection(Session &s, IntPtr pc, IntPtr address)
 bool DmpPrefetcher::differentialMatch(Session &s)
 {
    m_match_attempts++;
+
+   if (m_debug_pc && s.index_pc == m_debug_pc && m_dbg_match_prints < 8)
+   {
+      printf("[DMPPC] %lx: match attempt vs %lx, index_size=%u index_diffs=%zu target_diffs:",
+             m_debug_pc, s.target_pc, s.index_size, s.index_diffs.size());
+      for (UInt32 i = 0; i < s.target_diffs.size(); i++)
+         printf(" %ld", s.target_diffs[i]);
+      printf(" | index_diffs:");
+      for (UInt32 i = 0; i < s.index_diffs.size() && i < 8; i++)
+         printf(" %ld", s.index_diffs[i]);
+      printf("\n");
+      fflush(stdout);
+      m_dbg_match_prints++;
+   }
 
    if (m_debug && m_match_attempts <= 20)
    {
