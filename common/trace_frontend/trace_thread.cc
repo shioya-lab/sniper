@@ -409,18 +409,27 @@ Instruction* TraceThread::decode(Sift::Instruction &inst)
    // Ignore memory-referencing operands in NOP instructions
    if (!(dec_inst.is_nop()))
    {
-     // for(uint32_t mem_idx = 0; mem_idx < Sim()->getDecoder()->num_memory_operands(&dec_inst); ++mem_idx)
-     for(uint32_t mem_idx = 0; mem_idx < inst.num_addresses; ++mem_idx) {
+     // The operand list is built from the number of addresses this dynamic
+     // instance carries, because a vector access's element count is only known
+     // at run time. The *first* instruction of a trace is the exception: the
+     // frontend emits it before its operand addresses are known, so it arrives
+     // with num_addresses == 0. This Instruction is then cached per PC
+     // (m_icache), so an empty operand list would silently drop every memory
+     // access of that PC for the rest of the run. Fall back to the decoder's
+     // static count in that case; the loop in the performance model is bounded
+     // by the dynamic count, so an over-estimate is harmless.
+     uint32_t num_mem_operands = inst.num_addresses;
+     if (num_mem_operands == 0)
+       num_mem_operands = Sim()->getDecoder()->num_memory_operands(&dec_inst);
+
+     for(uint32_t mem_idx = 0; mem_idx < num_mem_operands; ++mem_idx) {
        if (Sim()->getDecoder()->op_read_mem(&dec_inst, mem_idx)) {
-         // fprintf(stderr, "mem_idx mem_read pushed %d\n", mem_idx);
          list.push_back(Operand(Operand::MEMORY, 0, Operand::READ));
        }
      }
 
-     // for(uint32_t mem_idx = 0; mem_idx < Sim()->getDecoder()->num_memory_operands(&dec_inst); ++mem_idx)
-     for(uint32_t mem_idx = 0; mem_idx < inst.num_addresses; ++mem_idx) {
+     for(uint32_t mem_idx = 0; mem_idx < num_mem_operands; ++mem_idx) {
        if (Sim()->getDecoder()->op_write_mem(&dec_inst, mem_idx)) {
-         // fprintf(stderr, "mem_idx mem_write pushed %d\n", mem_idx);
          list.push_back(Operand(Operand::MEMORY, 0, Operand::WRITE));
        }
      }
@@ -755,6 +764,7 @@ void TraceThread::addDetailedMemoryInfo(DynamicInstruction *dynins, Sift::Instru
       assert(mem_idx < inst.num_addresses);
       mem_address = inst.addresses[mem_idx];
    }
+
 
    bool no_mapping = false;
    UInt64 pa = va2pa(mem_address, is_prefetch ? &no_mapping : NULL);

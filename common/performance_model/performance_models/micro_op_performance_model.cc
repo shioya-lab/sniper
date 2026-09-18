@@ -290,6 +290,21 @@ void MicroOpPerformanceModel::handleInstruction(DynamicInstruction *dynins)
          {
             // Operand::READ
 
+            // Temporary: how a given instruction's read operands map to uops
+            {
+               static const char *dbg_env = getenv("SNIPER_DEBUG_MEM_PC");
+               static const uint64_t dbg_pc = dbg_env ? strtoull(dbg_env, NULL, 0) : 0;
+               static uint32_t dbg_shown = 0;
+               if (dbg_pc && dynins->instruction->getAddress() == dbg_pc && dbg_shown < 10)
+               {
+                  printf("[UOPDBG] ins=%lx addr=%lx uops=%zu num_loads=%zu load_base=%zx reads_done=%u\n",
+                         (unsigned long)dbg_pc, (unsigned long)info.addr, m_current_uops.size(),
+                         num_loads, load_base_index, (unsigned)num_reads_done);
+                  fflush(stdout);
+                  dbg_shown++;
+               }
+            }
+
             if (load_base_index != SIZE_MAX)
             {
                size_t load_index = load_base_index + num_reads_done;

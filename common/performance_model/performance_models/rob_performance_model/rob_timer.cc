@@ -1940,6 +1940,22 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
    if ((uop.getMicroOp()->isLoad() || uop.getMicroOp()->isStore())
        && uop.getDCacheHitWhere() == HitWhere::UNKNOWN) {
       uint64_t access_size_scale = uop.getMicroOp()->isVector() ? uop.getNumMergedInst() + 1 : 1;
+
+      // Temporary: see which address a given instruction's load uop issues with
+      {
+         static const char *dbg_env = getenv("SNIPER_DEBUG_MEM_PC");
+         static const uint64_t dbg_pc = dbg_env ? strtoull(dbg_env, NULL, 0) : 0;
+         static uint32_t dbg_shown = 0;
+         uint64_t ins_addr = uop.getMicroOp()->getInstruction() ? uop.getMicroOp()->getInstruction()->getAddress() : 0;
+         if (dbg_pc && ins_addr == dbg_pc && dbg_shown < 10)
+         {
+            printf("[ISSUEDBG] ins=%lx uop_addr=%lx size=%u load=%d\n",
+                   (unsigned long)ins_addr, (unsigned long)uop.getAddress().address,
+                   uop.getMicroOp()->getMemoryAccessSize(), (int)uop.getMicroOp()->isLoad());
+            fflush(stdout);
+            dbg_shown++;
+         }
+      }
       MemoryResult res = m_core->accessMemory(
           Core::NONE,
           uop.getMicroOp()->isVector() ? (uop.getMicroOp()->isLoad() ? Core::READ_VEC : Core::WRITE_VEC) :
