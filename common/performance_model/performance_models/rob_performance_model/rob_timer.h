@@ -89,6 +89,8 @@ private:
          bool front_stall_now;
 
          bool lost_ooo_counted;  // (2026-07-11) lost-OoO(ready だが in-order 制約で潰された)を命令単位で1回だけ数えるためのフラグ
+         bool war_renamed;       // (2026-11-01 #96 案b) WAR 回避のため、ordered set だが新しい物理レジスタを確保した (全 uop に継承)
+         int8_t vinf_cls;        // (2026-10-31 #96) 先頭 uop のみ: k*3+s (k=ld/st/ar, s=reo/ord/nod)。-1 = 対象外 (スカラ・vset・後続 uop)
          bool tainted;           // (2026-07-12) default_inorder 用: この命令が「ミス本人 or ミスの子孫」か。dispatch で決定、in-flight tainted count に加算。
    };
 
@@ -482,6 +484,49 @@ private:
                                           //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
                                           //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
    size_t m_num_vldq_alloc = 0;  // 計装(2026-07-08): VLDQ(vec_load_queue)を実際に割り当てた回数。
+   // (2026-10-30 #95) VLDQ の利用内訳とマージ機会 (Bloom VLDQ 時のみ, タイミング非影響)
+   //   vl_insn: ディスパッチしたベクトルロード命令 / vl_ordered: うち ordered set (VLDQ を取らない)
+   //   alloc_{unit,strided,indexed,other}: 確保したエントリの種別 (unit = cache-line squash 対象 = unit-stride/whole-reg/stride0)
+   //   pair_*: 確保のたびに直前の確保ロードと比べる。live = 直前のロードがまだ VLDQ にいる,
+   //           store = 間にストア(スカラ/ベクトル)がディスパッチされた, unit_adj = 両方 unit で直前の末尾 == 今回の先頭
+   //   occ_sum/occ_max: 確保時点の使用中エントリ数 (今回分を含む) の合計と最大
+   UInt64 m_vldq_vl_insn = 0, m_vldq_vl_ordered = 0;
+   // (2026-10-31 #96) 動的ベクトル命令の分類 (タイミング非影響)。dispatch 時の first uop で 1 命令 1 回数える。
+   //   [種別 0=load 1=store 2=その他(演算等)][0=reordered set(実レジスタ確保) 1=ordered set(予約群) 2=ベクトルの宛先なし]
+   UInt64 m_vcls[3][3] = {{0}};
+   UInt64 m_vcls_vset = 0;   // vsetvl/vsetvli/vsetivli (分類から除外)
+   void vclsDispatch(RobEntry *entry);
+   // (2026-10-31 #96 Q13/Q2) 追い越しと同時存在数の計装 (タイミング非影響)。
+   //   vovt_iss: 先頭 uop の発行数, vovt_v: より古い未発行のベクトル uop がある状態で発行, vovt_any: スカラ含む
+   UInt64 m_vovt_iss[3][3] = {{0}}, m_vovt_v[3][3] = {{0}}, m_vovt_any[3][3] = {{0}};
+   //   in-flight (先頭 uop の dispatch〜commit) 命令数。[0]=reordered, [1]=ordered(ベクトル宛先), [2]=全ベクトル命令
+   UInt64 m_vinf_cur[3] = {0}, m_vinf_sum[3] = {0}, m_vinf_max[3] = {0};
+   UInt64 m_vinf_hist[17] = {0};   // reordered の in-flight 数を 8 刻みで区切ったサイクル数 (最後は 128 以上)
+   UInt64 m_vinf_last_cyc = 0, m_vinf_cycles = 0;
+   void vinfTick();
+   // (2026-11-01 #96) ordered set の追い越しの安全性。
+   //   m_cfg_ordered_strict: 0=従来 (より古い ordered set の未発行だけで止める), 1=より古い未発行のベクトル uop があれば
+   //   ordered set とベクトルストアを発行しない, 2=1 に加えてより古い未発行のスカラ uop でも止める。
+   int m_cfg_ordered_strict = 0;
+   bool m_cfg_ordered_war_rename = false;   // (2026-11-01 #96 案b) dispatch 時に WAR があれば ordered set 命令にも物理レジスタを確保し、strict の対象から外す
+   UInt64 m_war_rename_count = 0;           // 案b で物理レジスタを追加確保した ordered set 命令数
+   bool hasOlderUnissuedReader(dl::Decoder::decoder_reg r);
+   //   ordered set (ベクトル宛先あり [0] / ベクトルストア [1]) の先頭 uop の発行時の状況。
+   //   iss: 発行数, v: より古い未発行のベクトル uop あり, any: スカラ含む, vld: より古い未発行のベクトルロードあり,
+   //   war: より古い未発行の uop が、この命令の宛先ベクトルレジスタを読む (in-place 上書きの WAR)
+   UInt64 m_oovt_iss[2] = {0}, m_oovt_v[2] = {0}, m_oovt_any[2] = {0}, m_oovt_vld[2] = {0}, m_oovt_war = 0;
+   UInt64 m_vldq_alloc_unit = 0, m_vldq_alloc_strided = 0, m_vldq_alloc_indexed = 0, m_vldq_alloc_other = 0;
+   UInt64 m_vldq_pair_live_nostore = 0, m_vldq_pair_live_store = 0, m_vldq_pair_dead = 0;
+   UInt64 m_vldq_pair_unit_adj = 0, m_vldq_pair_unit_adj_nostore = 0;
+   UInt64 m_vldq_occ_sum = 0, m_vldq_occ_max = 0;
+   UInt64 m_vldq_capacity = 0;
+   uint64_t m_vldq_last_inst = UINT64_MAX;   // 直前に VLDQ を確保したロード命令の命令 seq
+   bool     m_vldq_last_live = false, m_vldq_last_unit = false;
+   uint64_t m_vldq_last_end = 0;              // そのロードの最終アクセス末尾 (排他)
+   UInt64   m_vldq_stores_since = 0;          // 直前の確保以降にディスパッチされたストア命令数
+   uint64_t m_vldq_last_store_inst = UINT64_MAX;
+   void vldqStatsDispatch(DynamicMicroOp &uop, bool assigned);
+   void vldqStatsRelease(DynamicMicroOp *uop);
    // (2026-07-20) VLDQ リーク検出。is_vldq_assign(first uop)と is_vldq_release(last uop)が
    //   非対称になると VLDQ が枯渇して dispatch デッドロックする(既知: pr_road 等)。selective-inorder の
    //   taint 判定は全 uop で評価されるため、命令途中でカウンタが閾値を跨ぐと判定がブレうる。

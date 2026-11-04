@@ -39,15 +39,45 @@ MemoryDependencies::MemoryDependencies()
       m_cfg_bloom_filter_addr_lsb (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_addr_lsb")),
       m_cfg_bloom_filter_num_hashes (Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_num_hashes")),
       m_cfg_bloom_filter_hash (Sim()->getCfg()->getString("perf_model/core/rob_timer/bloom_filter_hash")),
+      m_cfg_bloom_filter_span (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/bloom_filter_span", false)),
+      m_cfg_bloom_filter_unit_lsb (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/bloom_filter_unit_lsb")
+                                   ? Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_unit_lsb") : 0),
+      m_cfg_bloom_filter_other_lsb (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/bloom_filter_other_lsb")
+                                    ? Sim()->getCfg()->getInt("perf_model/core/rob_timer/bloom_filter_other_lsb") : 0),
+      m_cfg_memdep_exact_span (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/memdep_exact_span", false)),
+      m_cfg_bloom_filter_all_matches (Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/bloom_filter_all_matches", false)),
       m_l1d_block_size(Sim()->getCfg()->getInt("perf_model/l1_dcache/cache_block_size")),
       m_vlen(Sim()->getCfg()->getInt("general/vlen")),
       producers(Sim()->getCfg()->getInt("perf_model/core/interval_timer/window_size")) // Maximum size should be one ROB worth of instructions
 {
    clear();
+   m_cur_bloom_lsb = (unsigned) m_cfg_bloom_filter_addr_lsb;
 
    registerStatsMetric("memory_access", 0, "num_vldq_conflict_check", &m_num_vldq_conflict_check);
    registerStatsMetric("memory_access", 0, "num_vldq_conflict",       &m_num_vldq_conflict);
    registerStatsMetric("memory_access", 0, "num_vldq_conflict_false_positive", &m_num_vldq_conflict_false_positive);
+   // (2026-10-30 #95) 影の正確照合
+   registerStatsMetric("memory_access", 0, "num_vldq_true_dep",          &m_num_vldq_true_dep);
+   registerStatsMetric("memory_access", 0, "num_vldq_missed_true_dep",   &m_num_vldq_missed_true_dep);
+   registerStatsMetric("memory_access", 0, "num_vldq_missed_older",      &m_num_vldq_missed_older);
+   registerStatsMetric("memory_access", 0, "num_vldq_fp_span",           &m_num_vldq_fp_span);
+   registerStatsMetric("memory_access", 0, "num_memdep_true_dep",        &m_num_memdep_true_dep);
+   registerStatsMetric("memory_access", 0, "num_memdep_missed_true_dep", &m_num_memdep_missed_true_dep);
+   registerStatsMetric("memory_access", 0, "num_vldq_dep_capped",        &m_num_vldq_dep_capped);
+   for (int k = 0; k < 2; ++k) {
+      const String s = k == 0 ? "lu" : "lo";
+      registerStatsMetric("memory_access", 0, "num_vldq_check_" + s,       &m_num_vldq_check_kind[k]);
+      registerStatsMetric("memory_access", 0, "num_vldq_fpc_intra_" + s,   &m_num_vldq_fpc_intra[k]);
+      registerStatsMetric("memory_access", 0, "num_vldq_fpc_spatial_" + s, &m_num_vldq_fpc_spatial[k]);
+      registerStatsMetric("memory_access", 0, "num_vldq_fpc_hash_" + s,    &m_num_vldq_fpc_hash[k]);
+   }
+   registerStatsMetric("memory_access", 0, "num_vldq_fpc_st_scalar", &m_num_vldq_fpc_store[0]);
+   registerStatsMetric("memory_access", 0, "num_vldq_fpc_st_vunit",  &m_num_vldq_fpc_store[1]);
+   registerStatsMetric("memory_access", 0, "num_vldq_fpc_st_vother", &m_num_vldq_fpc_store[2]);
+
+   LOG_ASSERT_ERROR(!(m_cfg_bloom_filter && (m_cfg_bloom_filter_span || m_cfg_bloom_filter_unit_lsb || m_cfg_bloom_filter_other_lsb)
+                      && m_cfg_bloom_filter_hash != "rotchunk_xorfold"),
+                    "bloom_filter_span / bloom_filter_unit_lsb は bloom_filter_hash=rotchunk_xorfold でのみ実装");
 
    // (2026-08-03) gather幅別 FP ヒストグラム: bloom_check_w{W} / bloom_fp_w{W} (W=0..BLOOM_WIDTH_MAX)
    for (unsigned w = 0; w <= BLOOM_WIDTH_MAX; ++w) {
@@ -611,21 +641,39 @@ void MemoryDependencies::RegisterBloomFilterRotateXorfold (DynamicMicroOp &micro
 }
 
 // per-chunk rotate->XOR-fold Bloom Filter 版 (rotate_xorfold の hash_i だけ差し替え)。
+//   (2026-10-30 #95) 範囲・粒度に対応。既定(span=false, unit_lsb=0)では従来と同一の挿入・照会になる。
+//     登録: エントリの粒度 lsb で [addr, addr+span) にかかる単位をすべて挿入(span=false なら先頭の単位のみ)
+//     照会: ストアの [address, address+span) にかかる単位のどれかで k ビットが全て立てば一致
+//     影の照合: 範囲の重なりで真の依存を求め、一致したストアと比べて取りこぼしを数える(タイミング非影響)
 void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &microOp, uint64_t &physicalAddress, uint64_t &memorySize)
 {
    const unsigned N = (unsigned) m_cfg_bloom_filter_len;
    const unsigned K = (unsigned) m_cfg_bloom_filter_num_hashes;   // <=6
-   const uint64_t comp = rotate_xorfold::prefold(physicalAddress >> m_cfg_bloom_filter_addr_lsb);
+   const uint64_t lspan = accessSpan(microOp, physicalAddress, memorySize);
 
    if (microOp.getMicroOp()->isFirst()) {
       flushBloomWidthHistogram();   // (2026-08-03) 直前命令の幅別 check/fp を確定
       bloom_filter_list.clear();
+      const bool unit = microOp.getMicroOp()->canVecSquash();
+      m_cur_bloom_lsb = (unit && m_cfg_bloom_filter_unit_lsb > 0)   ? (unsigned) m_cfg_bloom_filter_unit_lsb
+                      : (!unit && m_cfg_bloom_filter_other_lsb > 0) ? (unsigned) m_cfg_bloom_filter_other_lsb
+                      : (unsigned) m_cfg_bloom_filter_addr_lsb;
+      m_cur_ld_kind = microOp.getMicroOp()->canVecSquash() ? 0 : 1;
+      m_cur_ld_ranges.clear();
+   }
+   const unsigned lsb = m_cur_bloom_lsb;
+
+   const uint64_t u_first = physicalAddress >> lsb;
+   const uint64_t u_last  = m_cfg_bloom_filter_span ? (physicalAddress + lspan - 1) >> lsb : u_first;
+   for (uint64_t u = u_first; u <= u_last; ++u) {
+      const uint64_t comp = rotate_xorfold::prefold(u);
+      for (unsigned i = 0; i < K; ++i)
+         bloom_filter_list.insert(rotchunk_xorfold::hash_i(comp, i, N));
    }
 
-   for (unsigned i = 0; i < K; ++i)
-      bloom_filter_list.insert(rotchunk_xorfold::hash_i(comp, i, N));
-
    m_num_vldq_conflict_check++;
+   m_num_vldq_check_kind[m_cur_ld_kind]++;
+   m_cur_ld_ranges.push_back(std::make_pair(physicalAddress, lspan));
    ++m_cur_bloom_width;    // (2026-08-03) この要素アクセスを現命令の幅に計上
    ++m_cur_bloom_checks;
 
@@ -635,28 +683,95 @@ void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &mic
    if (m_disasm_by_pc.find(_pc) == m_disasm_by_pc.end())
       m_disasm_by_pc[_pc] = microOp.getMicroOp()->getInstruction()->getDisassembly();
 
+   // (2026-10-30 #95) 影の正確照合: 範囲が重なる最新の producer
+   uint64_t true_idx = 0;
+   const bool has_true = findOverlap(physicalAddress, lspan, true_idx);
+   if (has_true) m_num_vldq_true_dep++;
+
+   // 新しいストアから照会。既定は最初(最新)の一致で打ち切り、all_matches なら一致したストアすべてに依存を付ける。
+   //   依存の数は MAXIMUM_NUMBER_OF_DEPENDENCIES (assert) を超えないよう、後段(vector/membar)の分を残して打ち切る。
+   static const uint32_t DEP_MARGIN = 16;
+   int first_idx = -1;
+   bool true_matched = false;
    for (int idx = producers.size() - 1; idx >= 0; --idx) {
-      const uint64_t st_comp = rotate_xorfold::prefold(producers.at(idx).address >> m_cfg_bloom_filter_addr_lsb);
+      if (bloomProbe(producers.at(idx), lsb, N, K)) {
+         if (first_idx >= 0 && microOp.getDependenciesLength() + DEP_MARGIN >= MAXIMUM_NUMBER_OF_DEPENDENCIES) {
+            m_num_vldq_dep_capped++;
+            break;
+         }
+         microOp.addDependency(producers.at(idx).seqnr);
+         microOp.addMemoryDependency(producers.at(idx).seqnr);
+         if (first_idx < 0) first_idx = idx;
+         if (has_true && (uint64_t) idx == true_idx) true_matched = true;
+         if (!m_cfg_bloom_filter_all_matches) break;
+      }
+   }
+
+   if (first_idx >= 0) {
+      m_num_vldq_conflict++;
+      uint64_t found_st_idx;
+      uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
+      if (producerSequenceNumber == INVALID_SEQNR) {  // exact では重ならない = false positive
+         m_num_vldq_conflict_false_positive++;
+         ++m_cur_bloom_fp;   // (2026-08-03) 現命令(幅)の false positive を計上
+         m_fp_by_pc[_pc]++;  // (2026-08-04) PC別 FP
+      }
+      if (!has_true) {
+         m_num_vldq_fp_span++;
+         // 分類: 最初に一致したストア s を、この命令がここまで登録した範囲と比べる
+         const Producer &s = producers.at(first_idx);
+         bool intra = false, spatial = false;
+         for (const auto &r : m_cur_ld_ranges) {
+            if (s.address < r.first + r.second && r.first < s.address + s.span) intra = true;
+            if (shareUnit(r.first, r.second, s.address, s.span, lsb)) spatial = true;
+         }
+         if (intra)        m_num_vldq_fpc_intra[m_cur_ld_kind]++;
+         else if (spatial) m_num_vldq_fpc_spatial[m_cur_ld_kind]++;
+         else              m_num_vldq_fpc_hash[m_cur_ld_kind]++;
+         m_num_vldq_fpc_store[s.kind < 3 ? s.kind : 2]++;
+      }
+      else if (true_matched)
+         ;                                           // 重なる最新ストアに依存あり
+      else if (m_cfg_bloom_filter_all_matches || (uint64_t) first_idx < true_idx)
+         m_num_vldq_missed_true_dep++;               // 重なる最新ストアが一致しなかった
+      else
+         m_num_vldq_missed_older++;                  // より新しいストアの偽陽性一致で打ち切り
+   } else if (has_true) {
+      m_num_vldq_missed_true_dep++;
+   }
+}
+
+// (2026-10-30 #95) 2 つの範囲が粒度 lsb の登録単位を共有するか(span=false なら各々先頭の単位のみ = 登録・照会と同じ)
+bool MemoryDependencies::shareUnit(uint64_t a0, uint64_t s0, uint64_t a1, uint64_t s1, unsigned lsb) const
+{
+   const uint64_t f0 = a0 >> lsb, l0 = m_cfg_bloom_filter_span ? (a0 + s0 - 1) >> lsb : f0;
+   const uint64_t f1 = a1 >> lsb, l1 = m_cfg_bloom_filter_span ? (a1 + s1 - 1) >> lsb : f1;
+   return f0 <= l1 && f1 <= l0;
+}
+
+// (2026-10-30 #95) ストア p を粒度 lsb で照会する(span=false なら先頭の単位のみ = 従来どおり)
+bool MemoryDependencies::bloomProbe(const Producer &p, unsigned lsb, unsigned N, unsigned K) const
+{
+   const uint64_t u_first = p.address >> lsb;
+   const uint64_t u_last  = m_cfg_bloom_filter_span ? (p.address + p.span - 1) >> lsb : u_first;
+   for (uint64_t u = u_first; u <= u_last; ++u) {
+      const uint64_t comp = rotate_xorfold::prefold(u);
       bool all_hit = true;
       for (unsigned i = 0; i < K; ++i) {
-         if (bloom_filter_list.find(rotchunk_xorfold::hash_i(st_comp, i, N)) == bloom_filter_list.end()) {
+         if (bloom_filter_list.find(rotchunk_xorfold::hash_i(comp, i, N)) == bloom_filter_list.end()) {
             all_hit = false; break;
          }
       }
-      if (all_hit) {
-         microOp.addDependency(producers.at(idx).seqnr);
-         microOp.addMemoryDependency(producers.at(idx).seqnr);
-         m_num_vldq_conflict++;
-         uint64_t found_st_idx;
-         uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
-         if (producerSequenceNumber == INVALID_SEQNR) {  // exact では重ならない = false positive
-            m_num_vldq_conflict_false_positive++;
-            ++m_cur_bloom_fp;   // (2026-08-03) 現命令(幅)の false positive を計上
-            m_fp_by_pc[_pc]++;  // (2026-08-04) PC別 FP
-         }
-         return;
-      }
+      if (all_hit) return true;
    }
+   return false;
+}
+
+// (2026-10-30 #95) uop の実アクセス範囲の長さ。cache-line squash で束ねた要素があればその末尾まで。
+uint64_t MemoryDependencies::accessSpan(const DynamicMicroOp &microOp, uint64_t address, uint64_t size) const
+{
+   const uint64_t end = microOp.getSpanEnd();
+   return (end > address + size) ? end - address : size;
 }
 
 // (2026-08-04) PC別 check/fp を CSV ダンプ(全区間累積・単一コア想定)。FP降順。
@@ -753,6 +868,23 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
 
          uint64_t found_st_idx;
          uint64_t producerSequenceNumber = find(physicalAddress, memorySize, found_st_idx);
+
+         // (2026-10-30 #95) 影の正確照合と、memdep_exact_span による範囲照合
+         {
+            const uint64_t lspan = accessSpan(microOp, physicalAddress, memorySize);
+            uint64_t true_idx = 0;
+            const bool has_true = findOverlap(physicalAddress, lspan, true_idx);
+            if (has_true) {
+               m_num_memdep_true_dep++;
+               if (producerSequenceNumber == INVALID_SEQNR || found_st_idx < true_idx)
+                  m_num_memdep_missed_true_dep++;
+            }
+            if (m_cfg_memdep_exact_span) {
+               producerSequenceNumber = has_true ? producers.at(true_idx).seqnr : INVALID_SEQNR;
+               found_st_idx = true_idx;
+            }
+         }
+
          if (producerSequenceNumber != INVALID_SEQNR) /* producer found */
          {
             // fprintf (stderr, "  Producer found: PC=%08lx %s: 0x%08lx, %lx -> 0x%08lx, %lx\n", microOp.getMicroOp()->getInstruction()->getAddress(),
@@ -800,7 +932,9 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
       //   // memorySize = m_l1d_block_size;
       //   memorySize = m_vlen / 8;
       // }
-      add(microOp.getSequenceNumber(), physicalAddress, memorySize);
+      add(microOp.getSequenceNumber(), physicalAddress, memorySize,
+          accessSpan(microOp, physicalAddress, memorySize),   // (2026-10-30 #95) 範囲も保持
+          !microOp.getMicroOp()->isVector() ? 0u : (microOp.getMicroOp()->canVecSquash() ? 1u : 2u));
       // fprintf (stderr, "Store Register: PC=0x%08lx %s: 0x%08lx, %lx\n", microOp.getMicroOp()->getInstruction()->getAddress(),
       //          microOp.getMicroOp()->getInstruction()->getDisassembly().c_str(), 
       //                   physicalAddress, memorySize);
@@ -827,10 +961,23 @@ void MemoryDependencies::setDependencies(DynamicMicroOp &microOp, uint64_t lowes
    }
 }
 
-void MemoryDependencies::add(uint64_t sequenceNumber, uint64_t address, uint64_t size)
+void MemoryDependencies::add(uint64_t sequenceNumber, uint64_t address, uint64_t size, uint64_t span, unsigned kind)
 {
-   Producer producer = {sequenceNumber, address, size};
+   Producer producer = {sequenceNumber, address, size, span, kind};
    producers.push(producer);
+}
+
+// (2026-10-30 #95) [address, address+span) と範囲が重なる最新の producer
+bool MemoryDependencies::findOverlap(uint64_t address, uint64_t span, uint64_t &index)
+{
+   for (int i = producers.size() - 1; i >= 0; --i) {
+      const Producer &p = producers.at(i);
+      if (p.address < address + span && address < p.address + p.span) {
+         index = i;
+         return true;
+      }
+   }
+   return false;
 }
 
 uint64_t MemoryDependencies::find(uint64_t address, uint64_t size, uint64_t &index)
@@ -851,6 +998,7 @@ void MemoryDependencies::update(uint64_t sequenceNumber, uint64_t address, uint6
       if (producers.at(i).seqnr == sequenceNumber) {
          producers.at(i).address = address;
          producers.at(i).size = size;
+         producers.at(i).span = size;   // (2026-10-30 #95)
       }
    }
 }

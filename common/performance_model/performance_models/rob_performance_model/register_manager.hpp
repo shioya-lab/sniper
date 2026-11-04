@@ -172,6 +172,9 @@ class RegisterManager
      }
    }
 
+   // (2026-11-01 #96 案b) WAR 回避で ordered set 命令に追加で確保した物理レジスタを返す
+   void ReleaseExtraVecRegister () { m_phy_registers[VectorRegister] --; }
+
    AllocResult_t AllocateNormalVecRegister (DynamicMicroOp *uop) {
       if (m_phy_registers[VectorRegister] >= m_max_phy_registers[VectorRegister]) {
          return AllocFull;
