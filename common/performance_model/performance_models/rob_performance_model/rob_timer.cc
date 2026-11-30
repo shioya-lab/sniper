@@ -462,6 +462,23 @@ RobTimer::RobTimer(
          registerStatsMetric("rob_timer", core->getId(), String("vinf_max_") + in[s], &m_vinf_max[s]);
       }
       registerStatsMetric("rob_timer", core->getId(), "vinf_cycles", &m_vinf_cycles);
+      for (int k = 0; k < 3; ++k)   // (2026-11-11 Q13) 先頭 uop で判定する追い越し
+         for (int s = 0; s < 3; ++s) {
+            String n = String(kn[k]) + "_" + cn[s];
+            registerStatsMetric("rob_timer", core->getId(), "hovt_iss_" + n, &m_hovt_iss[k][s]);
+            registerStatsMetric("rob_timer", core->getId(), "hovt_v_" + n, &m_hovt_v[k][s]);
+            registerStatsMetric("rob_timer", core->getId(), "hovt_s_" + n, &m_hovt_s[k][s]);
+            registerStatsMetric("rob_timer", core->getId(), "hovt_any_" + n, &m_hovt_any[k][s]);
+         }
+      for (int s = 0; s < 3; ++s)
+         for (int b = 0; b < HOVT_DIST_BINS; ++b) {
+            registerStatsMetric("rob_timer", core->getId(), String("hovt_dist_") + cn[s] + "_" + itostr(b), &m_hovt_dist[s][b]);
+            registerStatsMetric("rob_timer", core->getId(), String("hovt_age_") + cn[s] + "_" + itostr(b), &m_hovt_age[s][b]);
+         }
+      registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_iss", &m_hovt_s_iss);
+      registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_v", &m_hovt_s_v);
+      registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_s", &m_hovt_s_s);
+      registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_any", &m_hovt_s_any);
       m_cfg_ordered_strict = Sim()->getCfg()->hasKey("perf_model/core/rob_timer/ordered_strict")
                              ? (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/ordered_strict") : 0;
       const char *on[2] = {"vd", "st"};
@@ -2513,6 +2530,10 @@ SubsecondTime RobTimer::doIssue()
    vinfTick();   // (2026-10-31 #96)
    bool vload_someone_wait_issue = false;   // (2026-11-01 #96) より古い未発行のベクトルロード
    uint32_t wait_vsrc_mask = 0;             // (2026-11-01 #96) より古い未発行 uop が読むベクトルレジスタ (v0..v31)
+   // (2026-11-11 Q13) 先頭 uop が未発行の、より古い命令 (ベクトル / スカラ) と、そのうち最も古いものの位置と dispatch 時刻
+   bool hv_head_wait = false, hs_head_wait = false;
+   UInt64 h_insn_idx = 0, h_oldest_idx = 0;
+   SubsecondTime h_oldest_disp = SubsecondTime::Zero();
 
    m_show_rob = false;
 
@@ -2520,6 +2541,7 @@ SubsecondTime RobTimer::doIssue()
    {
       RobEntry *entry = &rob.at(i);
       DynamicMicroOp *uop = entry->uop;
+      if (uop->isFirst()) ++h_insn_idx;   // (2026-11-11 Q13) 発行済みを含めて命令を数える
 
       // Vector Inorder Protocol:
       // vector_inorder=true : Arith/Mem Vector issued in-order
@@ -2721,6 +2743,34 @@ SubsecondTime RobTimer::doIssue()
          //    KANATA_PRINTF ("L\t%ld\t%d\t%s\n", entry->global_sequence_id, 2, "Issue Port, full");
          // }
          canIssue = false;          // blocked by structural hazard
+      }
+
+      // (2026-11-11 Q13) 先頭 uop で判定する追い越し (タイミング非影響)
+      if (uop->isFirst()) {
+         const bool vec = uop->getMicroOp()->isVector();
+         if (canIssue) {
+            const bool any = hv_head_wait || hs_head_wait;
+            if (vec && entry->vinf_cls >= 0) {
+               const int k = entry->vinf_cls / 3, s = entry->vinf_cls % 3;
+               ++m_hovt_iss[k][s];
+               if (hv_head_wait) ++m_hovt_v[k][s];
+               if (hs_head_wait) ++m_hovt_s[k][s];
+               if (any) {
+                  ++m_hovt_any[k][s];
+                  ++m_hovt_dist[s][hovtBin(h_insn_idx - h_oldest_idx)];
+                  const SubsecondTime t_now = now;
+                  ++m_hovt_age[s][hovtBin(t_now > h_oldest_disp ? SubsecondTime::divideRounded(t_now - h_oldest_disp, now.getPeriod()) : 0)];
+               }
+            } else if (!vec) {
+               ++m_hovt_s_iss;
+               if (hv_head_wait) ++m_hovt_s_v;
+               if (hs_head_wait) ++m_hovt_s_s;
+               if (any) ++m_hovt_s_any;
+            }
+         } else if (!vec || !uop->isVirtuallyIssued()) {
+            if (!hv_head_wait && !hs_head_wait) { h_oldest_idx = h_insn_idx; h_oldest_disp = entry->dispatched; }
+            (vec ? hv_head_wait : hs_head_wait) = true;
+         }
       }
 
       // 統計情報取得

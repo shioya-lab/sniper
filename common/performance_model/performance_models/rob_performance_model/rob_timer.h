@@ -504,6 +504,17 @@ private:
    UInt64 m_vinf_hist[17] = {0};   // reordered の in-flight 数を 8 刻みで区切ったサイクル数 (最後は 128 以上)
    UInt64 m_vinf_last_cyc = 0, m_vinf_cycles = 0;
    void vinfTick();
+   // (2026-11-11 Q13) 命令の先頭 uop だけで判定する追い越し (タイミング非影響)。
+   //   先頭 uop の発行時に、より古い命令で先頭 uop が未発行のものがあれば追い越しとする
+   //   (発行を始めた命令の残りの uop を待っている間に、後続が出るチェイニングの重なりは数えない)。
+   //   hovt_*[種別][分類] はベクトル命令 (vovt と同じ添字)、hovt_s_* はスカラ命令。
+   //   距離 = 追い越した命令と、最も古い未発行の命令との命令数の差。区間 1, 2-3, 4-7, ..., 64-127, 128 以上
+   static const int HOVT_DIST_BINS = 8;
+   UInt64 m_hovt_iss[3][3] = {{0}}, m_hovt_v[3][3] = {{0}}, m_hovt_s[3][3] = {{0}}, m_hovt_any[3][3] = {{0}};
+   UInt64 m_hovt_dist[3][HOVT_DIST_BINS] = {{0}};   // [分類] ベクトル命令の追い越し距離
+   UInt64 m_hovt_age[3][HOVT_DIST_BINS] = {{0}};    // [分類] 追い越された最も古い命令の dispatch からの経過サイクル (同じ区間)
+   UInt64 m_hovt_s_iss = 0, m_hovt_s_v = 0, m_hovt_s_s = 0, m_hovt_s_any = 0;
+   static int hovtBin(UInt64 x) { int b = 0; while (b < HOVT_DIST_BINS - 1 && x >= (2ull << b)) ++b; return b; }
    // (2026-11-01 #96) ordered set の追い越しの安全性。
    //   m_cfg_ordered_strict: 0=従来 (より古い ordered set の未発行だけで止める), 1=より古い未発行のベクトル uop があれば
    //   ordered set とベクトルストアを発行しない, 2=1 に加えてより古い未発行のスカラ uop でも止める。

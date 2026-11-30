@@ -641,6 +641,22 @@ bool RISCVDecoder::op_read_reg (const DecodedInst * inst, unsigned int idx)
   bool res = false;
   riscv::decode *dec = ((RISCVDecodedInst *)inst)->get_rv8_dec();
   const rv_operand_data *operand_data = rv_inst_operand_data[dec->op];
+  // (2026-11-05 v0fix) RVV 1.0 で vs2 欄が 00000 固定の命令を、rv8 は vs2 をソースに持つ形で定義している。
+  //   その欄が v0 の読み出しとして数えられ、偽の RAW 依存(と ReserveFlow のフラグ伝搬)を生むので除外する。
+  //   vmerge.vvm の vm=1 は vmv.v.v(本当のソースは vs1 のみ)なので vs2 / vs3 を除外する。
+  if (operand_data[idx].type == rv_type_vreg) {
+    const auto n = operand_data[idx].operand_name;
+    switch (dec->op) {
+      case rv_op_vid_v: case rv_op_vmv_vx: case rv_op_vfmv_v_f: case rv_op_vmv_s_x:
+        if (n == rv_operand_name_vs2) return false;
+        break;
+      case rv_op_vmerge_vvm:
+        // rv8 の dec->vm は命令語の bit25 を反映しないので、生の命令語から vm を読む
+        if (((*((RISCVDecodedInst *)inst)->get_rv8_inst() >> 25) & 1) && (n == rv_operand_name_vs2 || n == rv_operand_name_vs3)) return false;
+        break;
+      default: break;
+    }
+  }
   if (operand_data[idx].operand_name == rv_operand_name_rd ||
       operand_data[idx].operand_name == rv_operand_name_frd ||
       operand_data[idx].operand_name == rv_operand_name_vd) {
