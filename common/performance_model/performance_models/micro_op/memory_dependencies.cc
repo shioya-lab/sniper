@@ -654,6 +654,7 @@ void MemoryDependencies::RegisterBloomFilterRotchunkXorfold (DynamicMicroOp &mic
             ++m_cur_bloom_fp;   // (2026-08-03) 現命令(幅)の false positive を計上
             m_fp_by_pc[_pc]++;  // (2026-08-04) PC別 FP
          }
+         microOp.setBloomMatch(producerSequenceNumber != INVALID_SEQNR);  // (2026-11-16 loadmatch)
          return;
       }
    }

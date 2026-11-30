@@ -202,6 +202,13 @@ class DynamicMicroOp
       void setVecNormalAtAlloc(bool v) { m_vec_normal_at_alloc = v; }
       bool getVecNormalAtAlloc() { return m_vec_normal_at_alloc; }
 
+      // (2026-11-16 loadmatch) Bloom 検査の結果を uop に記録 (計数専用, タイミング非影響)
+      bool m_bloom_match = false;   // この uop の検査で Bloom が一致した
+      bool m_bloom_true  = false;   // 一致のうち exact でも重なった (真の衝突)
+      void setBloomMatch(bool is_true) { m_bloom_match = true; if (is_true) m_bloom_true = true; }
+      bool getBloomMatch() const { return m_bloom_match; }
+      bool getBloomTrue()  const { return m_bloom_true; }
+
       inline void setLPIQ () { this->m_is_in_lpiq = true; }
       inline void unsetLPIQ () { this->m_is_in_lpiq = false; }
       inline bool isInLPIQ () { return this->m_is_in_lpiq; }

@@ -439,6 +439,12 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve", &m_num_vecload_reserve);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve_hit", &m_num_vecload_reserve_hit);
    registerStatsMetric("rob_timer", core->getId(), "num_vldq_alloc", &m_num_vldq_alloc);
+   registerStatsMetric("rob_timer", core->getId(), "lm_reo_vecload_insts",   &m_lm_reo[0]);
+   registerStatsMetric("rob_timer", core->getId(), "lm_reo_vecload_matched", &m_lm_reo[1]);
+   registerStatsMetric("rob_timer", core->getId(), "lm_reo_vecload_fponly",  &m_lm_reo[2]);
+   registerStatsMetric("rob_timer", core->getId(), "lm_ord_vecload_insts",   &m_lm_ord[0]);
+   registerStatsMetric("rob_timer", core->getId(), "lm_ord_vecload_matched", &m_lm_ord[1]);
+   registerStatsMetric("rob_timer", core->getId(), "lm_ord_vecload_fponly",  &m_lm_ord[2]);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst", &m_num_vecinst);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst_reserve", &m_num_vecinst_reserve);
    // consume-based clear 内部統計 (2026-06-17)
@@ -1324,6 +1330,17 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 
          if (uop.isFirst()) {
             ++m_num_in_rob_head;
+         }
+
+         // (2026-11-16 loadmatch) ベクトルロード命令ごとに Bloom 一致を集計 (計数専用)
+         if (uop.getMicroOp()->isVecLoad()) {
+            if (uop.isFirst()) { m_lm_cur_any = false; m_lm_cur_true = false; }
+            if (uop.getBloomMatch()) { m_lm_cur_any = true; if (uop.getBloomTrue()) m_lm_cur_true = true; }
+            if (uop.isLast()) {
+               UInt64 *c = is_dyn_inorder_vecload(&uop) ? m_lm_ord : m_lm_reo;
+               ++c[0];
+               if (m_lm_cur_any) { ++c[1]; if (!m_lm_cur_true) ++c[2]; }
+            }
          }
 
          if (is_vldq_assign(&uop)) {

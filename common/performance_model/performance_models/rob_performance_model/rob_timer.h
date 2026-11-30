@@ -481,6 +481,11 @@ private:
                                           // これ1個で判定×実際の混同行列が完成する:
                                           //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
                                           //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
+   // (2026-11-16 loadmatch) ベクトルロード命令単位の Bloom 一致数 (計数専用, タイミング非影響)。
+   //   [0]=命令数 [1]=1回以上一致した命令数 [2]=偽陽性の一致だけだった命令数。reo=並べ替え(VLDQ 対象), ord=ordered set
+   UInt64 m_lm_reo[3] = {0, 0, 0};
+   UInt64 m_lm_ord[3] = {0, 0, 0};
+   bool m_lm_cur_any = false, m_lm_cur_true = false;
    size_t m_num_vldq_alloc = 0;  // 計装(2026-07-08): VLDQ(vec_load_queue)を実際に割り当てた回数。
    // (2026-07-20) VLDQ リーク検出。is_vldq_assign(first uop)と is_vldq_release(last uop)が
    //   非対称になると VLDQ が枯渇して dispatch デッドロックする(既知: pr_road 等)。selective-inorder の
