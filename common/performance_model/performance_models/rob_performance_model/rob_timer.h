@@ -515,6 +515,10 @@ private:
    UInt64 m_hovt_age[3][HOVT_DIST_BINS] = {{0}};    // [分類] 追い越された最も古い命令の dispatch からの経過サイクル (同じ区間)
    UInt64 m_hovt_s_iss = 0, m_hovt_s_v = 0, m_hovt_s_s = 0, m_hovt_s_any = 0;
    static int hovtBin(UInt64 x) { int b = 0; while (b < HOVT_DIST_BINS - 1 && x >= (2ull << b)) ++b; return b; }
+   // (2026-11-11 Q13 案1) ベクトルロードが、先頭 uop 未発行の古いベクトル命令を追い越すことだけを禁止する (既定 false)。
+   //   ロードの追い越しが性能にどれだけ寄与しているかを、他の資源を変えずに測るためのスイッチ。
+   bool m_cfg_vload_no_overtake_vec = false;
+   UInt64 m_vload_no_overtake_blocked = 0;   // このスイッチで発行を止めたサイクル×uop 数
    // (2026-11-01 #96) ordered set の追い越しの安全性。
    //   m_cfg_ordered_strict: 0=従来 (より古い ordered set の未発行だけで止める), 1=より古い未発行のベクトル uop があれば
    //   ordered set とベクトルストアを発行しない, 2=1 に加えてより古い未発行のスカラ uop でも止める。

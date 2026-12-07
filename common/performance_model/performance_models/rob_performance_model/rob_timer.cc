@@ -479,6 +479,8 @@ RobTimer::RobTimer(
       registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_v", &m_hovt_s_v);
       registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_s", &m_hovt_s_s);
       registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_any", &m_hovt_s_any);
+      m_cfg_vload_no_overtake_vec = Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/vload_no_overtake_vec", false);
+      registerStatsMetric("rob_timer", core->getId(), "vload_no_overtake_blocked", &m_vload_no_overtake_blocked);
       m_cfg_ordered_strict = Sim()->getCfg()->hasKey("perf_model/core/rob_timer/ordered_strict")
                              ? (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/ordered_strict") : 0;
       const char *on[2] = {"vd", "st"};
@@ -2735,6 +2737,12 @@ SubsecondTime RobTimer::doIssue()
           && (dyn_vector_inorder || uop->getMicroOp()->isVecStore()) && !entry->war_renamed
           && (vector_someone_wait_issue || (m_cfg_ordered_strict >= 2 && scalar_someone_wait_issue))) {
          canIssue = false;
+      }
+
+      // (2026-11-11 Q13 案1) ベクトルロードは、先頭 uop が未発行の古いベクトル命令があれば発行しない
+      if (canIssue && m_cfg_vload_no_overtake_vec && uop->getMicroOp()->isVecLoad() && hv_head_wait) {
+         canIssue = false;
+         ++m_vload_no_overtake_blocked;
       }
 
       // canIssue already marks issue ports as in use, so do this one last
