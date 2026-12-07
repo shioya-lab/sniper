@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <algorithm>
+#include <string>
 
 #define LPIQ_SIZE  (1024) * 8
 #define MAX_CACHE_MISS_TABLE_SIZE 8
@@ -174,6 +176,21 @@ RobTimer::RobTimer(
 {
    // (2026-07-11) Trigger Table 検証カウンタの登録(sim.stats.sqlite3 に per-core で出力)
    m_trigger_hash_shadow.assign(m_trigger_hash_probe_size, 0);
+   m_vec_alloc_at_issue = Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/vec_alloc_at_issue", false);
+   if (Sim()->getCfg()->hasKey("perf_model/core/rob_timer/vec_alloc_reserve"))
+      m_vec_alloc_reserve = Sim()->getCfg()->getInt("perf_model/core/rob_timer/vec_alloc_reserve");
+   LOG_ASSERT_ERROR(!m_vec_alloc_at_issue || m_vec_reserve_policy == VecReserveNone,
+                    "vec_alloc_at_issue is supported only with vec_reserve_policy=alloc_none");
+   registerStatsMetric("rob_timer", core->getId(), "vreg_issue_block", &m_vreg_issue_block);
+   registerStatsMetric("rob_timer", core->getId(), "vreg_issue_reserve_used", &m_vreg_issue_reserve_used);
+   if (Sim()->getCfg()->hasKey("log/vec_lifetime_trace")) {
+      std::string p = Sim()->getCfg()->getString("log/vec_lifetime_trace").c_str();
+      if (p != "" && p != "none") {
+         std::string cmd = "gzip -1 > '" + p + "'";
+         m_vlife_fp = popen(cmd.c_str(), "w");
+         fprintf(m_vlife_fp, "#seq pc d0 i0 i1 c0 c1 cm rsv nrm nuop dst src op\n");
+      }
+   }
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_adds", &m_trigger_table_adds);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_evictions", &m_trigger_table_evictions);
    registerStatsMetric("rob_timer", core->getId(), "trigger_table_hit_removals", &m_trigger_table_hit_removals);
@@ -581,6 +598,7 @@ void RobTimer::logMemAccessFootprintCsv(const DynamicMicroOp &uop, UInt64 addres
 
 RobTimer::~RobTimer()
 {
+   if (m_vlife_fp) { pclose(m_vlife_fp); m_vlife_fp = nullptr; }
    for(Rob::iterator it = this->rob.begin(); it != this->rob.end(); ++it)
       it->free();
 
@@ -866,6 +884,7 @@ void RobTimer::RobEntry::init(DynamicMicroOp *_uop, UInt64 sequenceNumber)
    tainted = false;
    vinf_cls = -1;
    war_renamed = false;
+   vreg_alloc_done = false;
 }
 
 void RobTimer::RobEntry::free()
@@ -1801,6 +1820,13 @@ bool RobTimer::allocateRegister (RobEntry *entry, SubsecondTime **cpiFrontEnd)
    dl::Decoder *dec = Sim()->getDecoder();
    dl::Decoder::decoder_reg dest_reg = uop->getMicroOp()->getDestinationRegister(0);
 
+   // (2026-11-14) delayed allocation: ベクトル宛先は dispatch で確保しない(issue 時に vregTryAllocAtIssue)。
+   //   解放は従来どおり last uop の commit (ReleaseRegister)。
+   if (m_vec_alloc_at_issue && dec->is_reg_vector(dest_reg)) {
+      uop->setVecNormalAtAlloc(true);
+      return false;
+   }
+
    RegisterManager::AllocResult_t alloc_result = m_reg_manager->AllocateRegister (uop);
    if (!dec->is_reg_vector(dest_reg)) {
       // 整数・浮動小数点レジスタ確保
@@ -2516,6 +2542,20 @@ SubsecondTime RobTimer::doIssue()
 
    m_show_rob = false;
 
+   if (m_vec_alloc_at_issue) {
+      m_oldest_unalloc_seq = UINT64_MAX;
+      dl::Decoder *odec = Sim()->getDecoder();
+      for (uint64_t j = 0; j < m_num_in_rob; ++j) {
+         RobEntry *e = &rob.at(j);
+         if (e->uop->isFirst() && !e->vreg_alloc_done &&
+             e->uop->getMicroOp()->getDestinationRegistersLength() != 0 &&
+             odec->is_reg_vector(e->uop->getMicroOp()->getDestinationRegister(0))) {
+            m_oldest_unalloc_seq = e->uop->getSequenceNumber();
+            break;
+         }
+      }
+   }
+
    for(uint64_t i = 0; i < m_num_in_rob; ++i)
    {
       RobEntry *entry = &rob.at(i);
@@ -2594,6 +2634,11 @@ SubsecondTime RobTimer::doIssue()
       }
       else
          canIssue = true;           // issue!
+
+      // (2026-11-14) delayed allocation: issue 可能になった時点でベクトル物理レジスタを確保。取れなければ見送り。
+      if (canIssue && m_vec_alloc_at_issue && !vregTryAllocAtIssue(i)) {
+         canIssue = false;
+      }
 
 
       if (uop->isInLPIQ()) {
@@ -3212,6 +3257,7 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
          vec_store_queue += m_vlen/64;
       }
 
+      if (m_vlife_fp) vlifeTrace(entry);
       releaseRegister (entry);
 
       if (entry->kanata_registered) {
@@ -3917,4 +3963,86 @@ void RobTimer::releaseLPIQ ()
    }
 
    return;
+}
+
+// (2026-11-14) vreg lifetime limit study tracer
+void RobTimer::vlifeTrace(RobEntry *entry)
+{
+   auto period = m_core->getDvfsDomain()->getPeriod();
+   auto cyc = [&](SubsecondTime t) -> UInt64 {
+      return (t == SubsecondTime::MaxTime()) ? (UInt64)-1 : (UInt64)SubsecondTime::divideRounded(t, period);
+   };
+   const MicroOp *mo = entry->uop->getMicroOp();
+   dl::Decoder *dec = Sim()->getDecoder();
+   UInt64 d = cyc(entry->dispatched), i = cyc(entry->issued), dn = cyc(entry->done);
+   if (entry->uop->isFirst() || m_vlife_nuop == 0) {
+      m_vlife_seq0 = entry->uop->getSequenceNumber();
+      m_vlife_d0 = d; m_vlife_i0 = i; m_vlife_i1 = i; m_vlife_c0 = dn; m_vlife_c1 = dn; m_vlife_nuop = 0;
+      m_vlife_rsv = entry->uop->isReserveInst() ? 1 : 0;
+      m_vlife_nrm = entry->uop->getVecNormalAtAlloc() ? 1 : 0;
+      m_vlife_src.clear(); m_vlife_dst.clear();
+   } else {
+      m_vlife_d0 = std::min(m_vlife_d0, d);
+      m_vlife_i0 = std::min(m_vlife_i0, i); m_vlife_i1 = std::max(m_vlife_i1, i);
+      m_vlife_c0 = std::min(m_vlife_c0, dn); m_vlife_c1 = std::max(m_vlife_c1, dn);
+   }
+   m_vlife_nuop++;
+   for (uint32_t k = 0; k < mo->getSourceRegistersLength(); k++) {
+      if (!dec->is_reg_vector(mo->getSourceRegister(k))) continue;
+      std::string n = mo->getSourceRegisterName(k).c_str();
+      if (std::find(m_vlife_src.begin(), m_vlife_src.end(), n) == m_vlife_src.end()) m_vlife_src.push_back(n);
+   }
+   for (uint32_t k = 0; k < mo->getDestinationRegistersLength(); k++) {
+      if (!dec->is_reg_vector(mo->getDestinationRegister(k))) continue;
+      std::string n = mo->getDestinationRegisterName(k).c_str();
+      if (std::find(m_vlife_dst.begin(), m_vlife_dst.end(), n) == m_vlife_dst.end()) m_vlife_dst.push_back(n);
+   }
+   if (!entry->uop->isLast()) return;
+   if (!m_vlife_src.empty() || !m_vlife_dst.empty()) {
+      std::string s, t;
+      for (auto &x : m_vlife_dst) { if (!t.empty()) t += ","; t += x; }
+      for (auto &x : m_vlife_src) { if (!s.empty()) s += ","; s += x; }
+      std::string dis = mo->getInstruction()->getDisassembly().c_str();
+      std::string op = dis.substr(0, dis.find_first_of(" \t"));
+      fprintf(m_vlife_fp, "%lu %lx %lu %lu %lu %lu %lu %lu %d %d %lu %s %s %s\n",
+              (unsigned long)m_vlife_seq0, (unsigned long)mo->getInstruction()->getAddress(),
+              (unsigned long)m_vlife_d0, (unsigned long)m_vlife_i0, (unsigned long)m_vlife_i1,
+              (unsigned long)m_vlife_c0, (unsigned long)m_vlife_c1, (unsigned long)now.getCycleCount(),
+              m_vlife_rsv, m_vlife_nrm, (unsigned long)m_vlife_nuop,
+              t.empty() ? "-" : t.c_str(), s.empty() ? "-" : s.c_str(), op.c_str());
+   }
+   m_vlife_nuop = 0;
+}
+
+// (2026-11-14) delayed allocation: issue 時にベクトル物理レジスタを確保する。
+//   グループ(多 uop 命令)の確保は first uop の entry に記録し、どの uop が先に issue しても 1 回だけ確保する。
+//   デッドロック回避: 通常は (使用数 + reserve < max) のときだけ確保でき、ROB 内最古の未割当グループだけが
+//   最後の reserve 本を使える。それより古い vec 書き込みは全て確保済みなので、最古は必ず進み commit で解放が回る。
+bool RobTimer::vregTryAllocAtIssue(uint64_t idx)
+{
+   RobEntry *entry = &rob.at(idx);
+   const MicroOp *mo = entry->uop->getMicroOp();
+   if (mo->getDestinationRegistersLength() == 0 || !Sim()->getDecoder()->is_reg_vector(mo->getDestinationRegister(0)))
+      return true;
+   uint64_t j = idx;
+   while (j > 0 && !rob.at(j).uop->isFirst()) j--;
+   RobEntry *first = &rob.at(j);
+   if (!first->uop->isFirst())   // first は既に commit 済み = 確保済み
+      return true;
+   if (first->vreg_alloc_done)
+      return true;
+   UInt64 cnt = m_reg_manager->getAllocVectorRegister();
+   UInt64 mx  = m_reg_manager->getMaxVectorRegister();
+   bool oldest = (first->uop->getSequenceNumber() == m_oldest_unalloc_seq);
+   bool ok = (cnt + m_vec_alloc_reserve < mx) || (oldest && cnt < mx);
+   if (!ok) {
+      m_vreg_issue_block++;
+      return false;
+   }
+   if (!(cnt + m_vec_alloc_reserve < mx)) m_vreg_issue_reserve_used++;
+   RegisterManager::AllocResult_t r = m_reg_manager->AllocateNormalVecRegister(first->uop);
+   LOG_ASSERT_ERROR(r == RegisterManager::AllocSuccess, "vregTryAllocAtIssue: allocation failed unexpectedly");
+   first->vreg_alloc_done = true;
+   if (oldest) m_oldest_unalloc_seq = UINT64_MAX;
+   return true;
 }

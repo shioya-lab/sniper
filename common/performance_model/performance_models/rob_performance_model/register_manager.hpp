@@ -119,6 +119,7 @@ class RegisterManager
    inline UInt64 getAllocIntRegister()    { return m_phy_registers[IntRegister   ]; }
    inline UInt64 getAllocFloatRegister()  { return m_phy_registers[FloatRegister ]; }
    inline UInt64 getAllocVectorRegister() { return m_phy_registers[VectorRegister]; }
+   inline UInt64 getMaxVectorRegister()   { return m_max_phy_registers[VectorRegister]; }
 
    inline UInt64 getNonPriVectorRegisters() { return m_res_reserv_registers; }
    inline UInt64 getNonPriMaxVectorRegisters() { return m_nonpri_max_vec_phy_registers; }
