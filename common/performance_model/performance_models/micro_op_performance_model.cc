@@ -107,6 +107,20 @@ MicroOpPerformanceModel::~MicroOpPerformanceModel()
    delete m_allocator;
 }
 
+// (2026-10-30 #95) cache-line squash された要素 [*, end) を、同じラインの最初の(squash されていない)uop の範囲に足す。
+//   memory_dependencies が unit-stride uop の実アクセス範囲 [addr, span_end) を得るために使う(タイミングには影響しない)。
+void MicroOpPerformanceModel::extendSquashSurvivor(size_t base_index, size_t index, IntPtr cache_line,
+                                                   UInt64 block_size, uint64_t end)
+{
+   for (size_t j = index; j-- > base_index; ) {
+      DynamicMicroOp *u = m_current_uops[j];
+      if (!u->isSquashed() && (u->getAddress().address & ~(block_size - 1)) == cache_line) {
+         u->extendSpanEnd(end);
+         return;
+      }
+   }
+}
+
 void MicroOpPerformanceModel::doSquashing(std::vector<DynamicMicroOp*> &current_uops, uint32_t first_squashed)
 {
    MicroOp::uop_type_t uop_type = MicroOp::UOP_INVALID;
@@ -330,6 +344,9 @@ void MicroOpPerformanceModel::handleInstruction(DynamicInstruction *dynins)
                      dynins->instruction->getAddress(), info.addr, Core::READ);
                   m_current_uops[load_index]->squash(&m_current_uops);
                   do_squashing = true;
+                  // (2026-10-30 #95) 同じラインを代表する(squash されていない)uop に、この要素の末尾を記録
+                  extendSquashSurvivor(load_base_index, load_index, cache_line, l1d_block_size,
+                                       info.addr + m_current_uops[load_index]->getMicroOp()->getMemoryAccessSize());
                } else {
                  // fprintf (stderr, "m_cache_lines_read pushed Addr = %08lx, %08lx\n",
                  //          info.addr, cache_line);
@@ -372,6 +389,9 @@ void MicroOpPerformanceModel::handleInstruction(DynamicInstruction *dynins)
                  // fprintf (stderr, "Write Do Squashing Activated\n");
                   m_current_uops[store_index]->squash(&m_current_uops);
                   do_squashing = true;
+                  // (2026-10-30 #95) ストアも同様に、代表 uop へ末尾を記録
+                  extendSquashSurvivor(store_base_index, store_index, cache_line, l1d_block_size,
+                                       info.addr + m_current_uops[store_index]->getMicroOp()->getMemoryAccessSize());
                }
                m_cache_lines_written.push_back(cache_line);
 

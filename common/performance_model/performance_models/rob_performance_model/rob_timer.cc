@@ -439,6 +439,21 @@ RobTimer::RobTimer(
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve", &m_num_vecload_reserve);
    registerStatsMetric("rob_timer", core->getId(), "num_vecload_reserve_hit", &m_num_vecload_reserve_hit);
    registerStatsMetric("rob_timer", core->getId(), "num_vldq_alloc", &m_num_vldq_alloc);
+   // (2026-10-30 #95) VLDQ の利用内訳とマージ機会
+   m_vldq_capacity = vec_load_queue;
+   registerStatsMetric("rob_timer", core->getId(), "vldq_vl_insn", &m_vldq_vl_insn);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_vl_ordered", &m_vldq_vl_ordered);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_alloc_unit", &m_vldq_alloc_unit);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_alloc_strided", &m_vldq_alloc_strided);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_alloc_indexed", &m_vldq_alloc_indexed);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_alloc_other", &m_vldq_alloc_other);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_pair_live_nostore", &m_vldq_pair_live_nostore);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_pair_live_store", &m_vldq_pair_live_store);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_pair_dead", &m_vldq_pair_dead);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_pair_unit_adj", &m_vldq_pair_unit_adj);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_pair_unit_adj_nostore", &m_vldq_pair_unit_adj_nostore);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_occ_sum", &m_vldq_occ_sum);
+   registerStatsMetric("rob_timer", core->getId(), "vldq_occ_max", &m_vldq_occ_max);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst", &m_num_vecinst);
    registerStatsMetric("rob_timer", core->getId(), "num_vecinst_reserve", &m_num_vecinst_reserve);
    // consume-based clear 内部統計 (2026-06-17)
@@ -1175,6 +1190,65 @@ SubsecondTime* RobTimer::findCpiComponent()
    return NULL;
 }
 
+// (2026-10-30 #95) VLDQ の利用内訳とマージ機会の計装 (Bloom VLDQ 時のみ呼ぶ。タイミングには影響しない)
+void RobTimer::vldqStatsDispatch(DynamicMicroOp &uop, bool assigned)
+{
+   const MicroOp *mop = uop.getMicroOp();
+   if (mop->isStore()) {   // ストア命令ごとに 1 回 (命令内の最初のストア uop で数える)
+      if (uop.getInstructionSequenceNumber() != m_vldq_last_store_inst) {
+         m_vldq_last_store_inst = uop.getInstructionSequenceNumber();
+         ++m_vldq_stores_since;
+      }
+      return;
+   }
+   if (!mop->isVecLoad())
+      return;
+   const uint64_t a = uop.getAddress().address;
+   const uint64_t e = std::max<uint64_t>(uop.getSpanEnd(), a + mop->getMemoryAccessSize());
+   if (uop.isFirst()) {
+      ++m_vldq_vl_insn;
+      if (!assigned) {
+         ++m_vldq_vl_ordered;
+         return;
+      }
+      const bool unit = mop->canVecSquash();
+      if (unit) {
+         ++m_vldq_alloc_unit;
+      } else {
+         const String dis = mop->getInstruction()->getDisassembly();
+         if (dis.find("vlux") != String::npos || dis.find("vlox") != String::npos) ++m_vldq_alloc_indexed;
+         else if (dis.find("vlse") != String::npos || dis.find("vlsse") != String::npos) ++m_vldq_alloc_strided;
+         else ++m_vldq_alloc_other;
+      }
+      if (m_vldq_last_inst != UINT64_MAX) {
+         const bool st = m_vldq_stores_since > 0;
+         if (!m_vldq_last_live) ++m_vldq_pair_dead;
+         else if (st)           ++m_vldq_pair_live_store;
+         else                   ++m_vldq_pair_live_nostore;
+         if (m_vldq_last_live && m_vldq_last_unit && unit && m_vldq_last_end == a) {
+            ++m_vldq_pair_unit_adj;
+            if (!st) ++m_vldq_pair_unit_adj_nostore;
+         }
+      }
+      const UInt64 in_use = m_vldq_capacity - vec_load_queue;   // 今回分を含む (呼び出しは確保の後)
+      m_vldq_occ_sum += in_use;
+      if (in_use > m_vldq_occ_max) m_vldq_occ_max = in_use;
+      m_vldq_last_inst = uop.getInstructionSequenceNumber();
+      m_vldq_last_live = true;
+      m_vldq_last_unit = unit;
+      m_vldq_last_end  = e;
+      m_vldq_stores_since = 0;
+   } else if (uop.getInstructionSequenceNumber() == m_vldq_last_inst) {
+      if (e > m_vldq_last_end) m_vldq_last_end = e;
+   }
+}
+
+void RobTimer::vldqStatsRelease(DynamicMicroOp *uop)
+{
+   if (uop->getInstructionSequenceNumber() == m_vldq_last_inst)
+      m_vldq_last_live = false;
+}
+
 SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 {
    SubsecondTime next_event = SubsecondTime::MaxTime();
@@ -1326,13 +1400,16 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
             ++m_num_in_rob_head;
          }
 
-         if (is_vldq_assign(&uop)) {
+         const bool vldq_assigned = is_vldq_assign(&uop);
+         if (vldq_assigned) {
             --vec_load_queue;
             ++m_num_vldq_alloc;
             // fprintf(stderr, "vec_load_queue descrease: idx=%ld VLDQ=%ld %d %s\n",
             //          entry->uop->getSequenceNumber(), vec_load_queue, entry->uop->isFirst(),
             //    entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());
          }
+         if (m_cfg_bloom_filter)
+            vldqStatsDispatch(uop, vldq_assigned);   // (2026-10-30 #95) タイミング非影響の計装
          if (!m_vec_store_inorder && uop.getMicroOp()->isVecStore() && uop.isFirst()) {
             // BUGFIX: dispatch should DECREMENT the available-slot count, not
             // increment it (the vec_load_queue equivalent at line 1100 uses
@@ -2989,6 +3066,8 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
       }
       if (is_vldq_release(entry->uop)) {
          vec_load_queue++;
+         if (m_cfg_bloom_filter)
+            vldqStatsRelease(entry->uop);   // (2026-10-30 #95)
          // fprintf(stderr, "vec_load_queue increase: idx=%ld VLDQ=%ld %d %s\n",
          //          entry->uop->getSequenceNumber(), vec_load_queue, entry->uop->isFirst(),
          //          entry->uop->getMicroOp()->getInstruction()->getDisassembly().c_str());

@@ -95,6 +95,9 @@ class DynamicMicroOp
 
       uint32_t mergedInstCount;
 
+      // (2026-10-30 #95) cache-line squash で束ねた要素の末尾アドレス(排他)。0 = 束ねていない
+      uint64_t m_span_end;
+
       const uint8_t m_vector_issue_times_max;
 
       bool preload_done;
@@ -285,6 +288,8 @@ class DynamicMicroOp
 
       void incrMergedInst() { this->mergedInstCount++; }
       uint32_t getNumMergedInst() const { return this->mergedInstCount; }
+      void extendSpanEnd(uint64_t end) { if (end > m_span_end) m_span_end = end; }
+      uint64_t getSpanEnd() const { return m_span_end; }
 
       // More dynamic, architecture-dependent information to be defined by derived classes
       virtual const char* getType() const = 0; // Make this class pure virtual

@@ -20,6 +20,18 @@ class MemoryDependencies
    uint64_t m_cfg_bloom_filter_addr_lsb;
    uint64_t m_cfg_bloom_filter_num_hashes;   // k: ハッシュ個数 (entropy-fold 版で使用)
    String m_cfg_bloom_filter_hash;           // "tabulation"(既定) | "rotate_xorfold"
+
+   // (2026-10-30 #95) unit-stride の cache-line squash 対策。いずれも既定は無効(従来結果をそのまま再現)。
+   //   bloom_filter_span    : squash で束ねた要素の範囲 [addr, span_end) にかかる全単位を登録・照会する
+   //   bloom_filter_unit_lsb: >0 なら unit-stride ロードのエントリだけ 2^G B 粒度で登録(ストアはエントリの粒度で照会)
+   //   memdep_exact_span    : Bloom を使わない exact 照合(find)も範囲の重なりで判定する
+   bool     m_cfg_bloom_filter_span;
+   uint64_t m_cfg_bloom_filter_unit_lsb;
+   bool     m_cfg_memdep_exact_span;
+   //   bloom_filter_all_matches: 一致したストアすべてに依存を付ける(従来は最新の一致 1 つで打ち切り)。
+   //     ハードウェアでは各ストアが実行時に独立に VLDQ を検索するので、こちらがハードウェアに近い。
+   bool     m_cfg_bloom_filter_all_matches;
+   unsigned m_cur_bloom_lsb = 0;             // 集計中ロード命令(=1 VLDQ エントリ)の登録粒度
    
    UInt64 m_l1d_block_size;
    UInt64 m_vlen;
@@ -27,6 +39,15 @@ class MemoryDependencies
    UInt64 m_num_vldq_conflict_check = 0;
    UInt64 m_num_vldq_conflict = 0;
    UInt64 m_num_vldq_conflict_false_positive = 0;
+
+   // (2026-10-30 #95) 影の正確照合(タイミング非影響): 範囲の重なりで真の依存を判定し、Bloom/exact の取りこぼしを数える
+   UInt64 m_num_vldq_true_dep = 0;           // Bloom 照合したロード uop のうち、実行中の古いストアと実際に重なるもの
+   UInt64 m_num_vldq_missed_true_dep = 0;    // 重なる最新ストアに依存を付けられなかった(一致なし、またはより古いストアで一致)
+   UInt64 m_num_vldq_missed_older = 0;       // より新しいストアとの偽陽性一致で照合を打ち切り、重なるストアを見なかった
+   UInt64 m_num_vldq_fp_span = 0;            // 一致したが、実際に重なるストアが一つもない(範囲基準の偽陽性)
+   UInt64 m_num_memdep_true_dep = 0;         // exact 照合のロード uop で、実際に重なる古いストアがあるもの
+   UInt64 m_num_memdep_missed_true_dep = 0;  // exact 照合がその最新ストアに依存を付けられなかったもの
+   UInt64 m_num_vldq_dep_capped = 0;         // all_matches で依存数の上限に達し、以降の一致ストアに依存を付けなかった回数
 
    // (2026-08-03) gather幅別 FP 計装: 1命令(=1 VLDQエントリ)が bloom に挿入した要素数(幅W)
    //   ごとに check / false-positive を集計。命令境界(isFirst)で直前命令ぶんを確定(flush)。
@@ -62,6 +83,7 @@ class MemoryDependencies
          uint64_t seqnr;
          uint64_t address;
          uint64_t size;
+         uint64_t span;   // (2026-10-30 #95) 実アクセス範囲の長さ(squash で束ねた要素を含む)
       };
       // List of all active writers, ordered by sequence number
       // This makes it easy to remove old entries, just compare the front of the queue with lowestValidSequenceNumber
@@ -74,7 +96,11 @@ class MemoryDependencies
       CircularQueue<Producer> producers;
       uint64_t membar;
 
-      void add(uint64_t sequenceNumber, uint64_t address, uint64_t size);
+      void add(uint64_t sequenceNumber, uint64_t address, uint64_t size, uint64_t span);
+      // (2026-10-30 #95) 範囲 [address, address+span) と重なる最新の producer を返す
+      bool findOverlap(uint64_t address, uint64_t span, uint64_t &index);
+      uint64_t accessSpan(const DynamicMicroOp &microOp, uint64_t address, uint64_t size) const;
+      bool bloomProbe(const Producer &p, unsigned lsb, unsigned N, unsigned K) const;
       uint64_t find(uint64_t address, uint64_t size, uint64_t &index);
       void clean(uint64_t lowestValidSequenceNumber);
       void update(uint64_t sequenceNumber, uint64_t address, uint64_t size);

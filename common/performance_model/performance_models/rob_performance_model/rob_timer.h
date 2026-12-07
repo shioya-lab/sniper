@@ -482,6 +482,25 @@ private:
                                           //   FalseInOrder = reserve - reserve_hit (in-order にしたが実ミス)
                                           //   FalseOoO     = l1d_hit - reserve_hit (OoO にしたが実ヒット)
    size_t m_num_vldq_alloc = 0;  // 計装(2026-07-08): VLDQ(vec_load_queue)を実際に割り当てた回数。
+   // (2026-10-30 #95) VLDQ の利用内訳とマージ機会 (Bloom VLDQ 時のみ, タイミング非影響)
+   //   vl_insn: ディスパッチしたベクトルロード命令 / vl_ordered: うち ordered set (VLDQ を取らない)
+   //   alloc_{unit,strided,indexed,other}: 確保したエントリの種別 (unit = cache-line squash 対象 = unit-stride/whole-reg/stride0)
+   //   pair_*: 確保のたびに直前の確保ロードと比べる。live = 直前のロードがまだ VLDQ にいる,
+   //           store = 間にストア(スカラ/ベクトル)がディスパッチされた, unit_adj = 両方 unit で直前の末尾 == 今回の先頭
+   //   occ_sum/occ_max: 確保時点の使用中エントリ数 (今回分を含む) の合計と最大
+   UInt64 m_vldq_vl_insn = 0, m_vldq_vl_ordered = 0;
+   UInt64 m_vldq_alloc_unit = 0, m_vldq_alloc_strided = 0, m_vldq_alloc_indexed = 0, m_vldq_alloc_other = 0;
+   UInt64 m_vldq_pair_live_nostore = 0, m_vldq_pair_live_store = 0, m_vldq_pair_dead = 0;
+   UInt64 m_vldq_pair_unit_adj = 0, m_vldq_pair_unit_adj_nostore = 0;
+   UInt64 m_vldq_occ_sum = 0, m_vldq_occ_max = 0;
+   UInt64 m_vldq_capacity = 0;
+   uint64_t m_vldq_last_inst = UINT64_MAX;   // 直前に VLDQ を確保したロード命令の命令 seq
+   bool     m_vldq_last_live = false, m_vldq_last_unit = false;
+   uint64_t m_vldq_last_end = 0;              // そのロードの最終アクセス末尾 (排他)
+   UInt64   m_vldq_stores_since = 0;          // 直前の確保以降にディスパッチされたストア命令数
+   uint64_t m_vldq_last_store_inst = UINT64_MAX;
+   void vldqStatsDispatch(DynamicMicroOp &uop, bool assigned);
+   void vldqStatsRelease(DynamicMicroOp *uop);
    // (2026-07-20) VLDQ リーク検出。is_vldq_assign(first uop)と is_vldq_release(last uop)が
    //   非対称になると VLDQ が枯渇して dispatch デッドロックする(既知: pr_road 等)。selective-inorder の
    //   taint 判定は全 uop で評価されるため、命令途中でカウンタが閾値を跨ぐと判定がブレうる。
