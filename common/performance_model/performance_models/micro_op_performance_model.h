@@ -27,6 +27,7 @@ protected:
    virtual boost::tuple<uint64_t,uint64_t> simulate(const std::vector<DynamicMicroOp*>& insts) = 0;
    virtual void notifyElapsedTimeUpdate() = 0;
    void doSquashing(std::vector<DynamicMicroOp*> &current_uops, uint32_t first_squashed = 0);
+   void extendSquashSurvivor(size_t base_index, size_t index, IntPtr cache_line, UInt64 block_size, uint64_t end);
 
 private:
    void handleInstruction(DynamicInstruction *instruction);
