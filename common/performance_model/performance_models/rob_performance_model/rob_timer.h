@@ -89,6 +89,7 @@ private:
          bool front_stall_now;
 
          bool lost_ooo_counted;  // (2026-07-11) lost-OoO(ready だが in-order 制約で潰された)を命令単位で1回だけ数えるためのフラグ
+         bool vreg_alloc_done;   // (2026-11-14) vec_alloc_at_issue: このグループ(first uop に記録)が物理レジスタを確保済みか
          bool tainted;           // (2026-07-12) default_inorder 用: この命令が「ミス本人 or ミスの子孫」か。dispatch で決定、in-flight tainted count に加算。
    };
 
@@ -716,6 +717,19 @@ private:
   // (2026-07-11) Trigger Table 検証用インスツルメンテーション(sim.stats へ出力)。
   //   ハッシュ表化する前に、現 deque のまま ①サイズ十分性(FIFO eviction) ②仮想 direct-mapped
   //   (size=m_trigger_hash_probe_size)の衝突率 ③recency/ignore 動作 を bfs_urand 等で実測する。
+  // (2026-11-14) vreg lifetime limit study: commit 時に命令単位で dispatch/issue/done/commit と vec src/dst を出力
+  FILE *m_vlife_fp = nullptr;
+  UInt64 m_vlife_seq0=0, m_vlife_d0=0, m_vlife_i0=0, m_vlife_i1=0, m_vlife_c0=0, m_vlife_c1=0, m_vlife_nuop=0;
+  int m_vlife_rsv=0, m_vlife_nrm=0;
+  std::vector<std::string> m_vlife_src, m_vlife_dst;
+  void vlifeTrace(RobEntry *entry);
+  // (2026-11-14) delayed allocation: ベクトル物理レジスタを dispatch でなく issue 時に確保 (alloc_none 専用)
+  bool m_vec_alloc_at_issue = false;
+  UInt64 m_vec_alloc_reserve = 1;          // 最古の未割当グループ専用に残す本数 (デッドロック回避)
+  UInt64 m_oldest_unalloc_seq = UINT64_MAX; // doIssue パス開始時に計算する最古の未割当 vec-dest グループ
+  UInt64 m_vreg_issue_block = 0;           // レジスタ不足で issue を見送った回数
+  UInt64 m_vreg_issue_reserve_used = 0;    // 予約枠で確保した回数
+  bool vregTryAllocAtIssue(uint64_t idx);
   const UInt64 m_trigger_hash_probe_size;        // シャドウ直接マップ表サイズ(衝突計測用, config 可変)
   std::vector<UInt64> m_trigger_hash_shadow;     // index=hash(pc)%N -> 最後に見た PC(0=空)
   UInt64 m_trigger_table_adds = 0;               // 新規エントリ push 総数
