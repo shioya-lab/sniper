@@ -183,6 +183,14 @@ RobTimer::RobTimer(
                     "vec_alloc_at_issue is supported only with vec_reserve_policy=alloc_none");
    registerStatsMetric("rob_timer", core->getId(), "vreg_issue_block", &m_vreg_issue_block);
    registerStatsMetric("rob_timer", core->getId(), "vreg_issue_reserve_used", &m_vreg_issue_reserve_used);
+   m_vec_reuse = Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/vec_reuse", false);
+   LOG_ASSERT_ERROR(!m_vec_reuse || m_vec_alloc_at_issue, "vec_reuse requires vec_alloc_at_issue=true");
+   registerStatsMetric("rob_timer", core->getId(), "vreg_reuse", &m_vreg_reuse);
+   registerStatsMetric("rob_timer", core->getId(), "vreg_reuse_inplace", &m_vreg_reuse_inplace);
+   for (int k = 0; k < 32; k++) {
+      m_vcur[k] = (1ULL << 62) | k;
+      m_vval[m_vcur[k]] = VVal{0, false, false, 0};
+   }
    if (Sim()->getCfg()->hasKey("log/vec_lifetime_trace")) {
       std::string p = Sim()->getCfg()->getString("log/vec_lifetime_trace").c_str();
       if (p != "" && p != "none") {
@@ -1448,6 +1456,7 @@ SubsecondTime RobTimer::doDispatch(SubsecondTime **cpiComponent)
 
          entry->fetch = missed_icache;
          entry->dispatched = now;
+         if (m_vec_reuse) vreuseDispatch(entry);
          ++m_num_in_rob;
          ++m_rs_entries_used;
 
@@ -3258,7 +3267,8 @@ SubsecondTime RobTimer::doCommit(uint64_t& instructionsExecuted)
       }
 
       if (m_vlife_fp) vlifeTrace(entry);
-      releaseRegister (entry);
+      if (!(m_vec_reuse && vreuseCommit(entry)))
+         releaseRegister (entry);
 
       if (entry->kanata_registered) {
          KANATA_PRINTF ("E\t%ld\t%d\t%s\n", entry->global_sequence_id, 0, "Cm");
@@ -3965,6 +3975,104 @@ void RobTimer::releaseLPIQ ()
    return;
 }
 
+// (2026-11-14) 1本化: 要素単位でない(要素間・幅変換・マスク宛先)命令は対象外
+static bool vreuseEligibleOp(const std::string &op)
+{
+   static const char *ex[] = {"vrgather", "vslide", "vfslide", "vred", "vfred", "vwred", "vfwred",
+                              "vw", "vfw", "vn", "vfn", "vcompress", "viota", "vms", "vmf",
+                              "vmadc", "vmsbc", "vzext", "vsext", "vid", nullptr};
+   for (int i = 0; ex[i]; i++)
+      if (op.compare(0, strlen(ex[i]), ex[i]) == 0) return false;
+   return true;
+}
+
+static int vreuseRegIdx(const char *s)
+{
+   if (s[0] != 'v' || s[1] < '0' || s[1] > '9') return -1;
+   int k = atoi(s + 1);
+   return (k >= 0 && k < 32) ? k : -1;
+}
+
+void RobTimer::vreuseDispatch(RobEntry *entry)
+{
+   DynamicMicroOp *u = entry->uop;
+   const MicroOp *mo = u->getMicroOp();
+   if (!mo->isVector()) return;
+   dl::Decoder *dec = Sim()->getDecoder();
+   if (u->isFirst()) {
+      m_vdisp_grp = u->getSequenceNumber();
+      VGrp &g = m_vgrp[m_vdisp_grp];
+      g = VGrp();
+      std::string dis = mo->getInstruction()->getDisassembly().c_str();
+      g.elig = vreuseEligibleOp(dis.substr(0, dis.find_first_of(" \t")));
+   }
+   auto git = m_vgrp.find(m_vdisp_grp);
+   if (git == m_vgrp.end()) return;
+   VGrp &g = git->second;
+   for (uint32_t k = 0; k < mo->getSourceRegistersLength(); k++) {
+      if (!dec->is_reg_vector(mo->getSourceRegister(k))) continue;
+      int r = vreuseRegIdx(mo->getSourceRegisterName(k).c_str());
+      if (r < 0) continue;
+      UInt64 v = m_vcur[r];
+      if (std::find(g.src.begin(), g.src.end(), v) == g.src.end()) {
+         g.src.push_back(v);
+         m_vval[v].readers++;
+      }
+   }
+   for (uint32_t k = 0; k < mo->getDestinationRegistersLength(); k++) {
+      if (!dec->is_reg_vector(mo->getDestinationRegister(k))) continue;
+      int r = vreuseRegIdx(mo->getDestinationRegisterName(k).c_str());
+      if (r >= 0 && std::find(g.dst.begin(), g.dst.end(), r) == g.dst.end()) g.dst.push_back(r);
+   }
+   if (u->isLast()) {
+      for (int r : g.dst) {
+         UInt64 old = m_vcur[r];
+         auto it = m_vval.find(old);
+         if (it != m_vval.end()) { it->second.killed = true; it->second.killer = m_vdisp_grp; }
+         g.killed.push_back(old);
+         m_vcur[r] = m_vdisp_grp;
+         m_vval[m_vdisp_grp] = VVal{0, false, false, 0};
+      }
+   }
+}
+
+bool RobTimer::vreuseTry(RobEntry *first)
+{
+   UInt64 seq = first->uop->getSequenceNumber();
+   auto git = m_vgrp.find(seq);
+   if (git == m_vgrp.end() || !git->second.elig || git->second.dst.size() != 1) return false;
+   for (UInt64 v : git->second.src) {
+      auto it = m_vval.find(v);
+      if (it == m_vval.end()) continue;
+      VVal &x = it->second;
+      if (x.readers == 1 && x.killed && !x.reused) {
+         x.reused = true;
+         m_reuse_grp.insert(seq);
+         m_vreg_reuse++;
+         if (x.killer == seq) m_vreg_reuse_inplace++;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool RobTimer::vreuseCommit(RobEntry *entry)
+{
+   DynamicMicroOp *u = entry->uop;
+   if (!u->getMicroOp()->isVector()) return false;
+   if (u->isFirst()) m_vcommit_grp = u->getSequenceNumber();
+   if (!u->isLast()) return false;
+   bool reused = m_reuse_grp.erase(m_vcommit_grp) > 0;
+   auto git = m_vgrp.find(m_vcommit_grp);
+   if (git != m_vgrp.end()) {
+      for (UInt64 v : git->second.killed) m_vval.erase(v);   // 旧値の読み手は全て commit 済み
+      m_vgrp.erase(git);
+   }
+   const MicroOp *mo = u->getMicroOp();
+   return reused && mo->getDestinationRegistersLength() != 0 &&
+          Sim()->getDecoder()->is_reg_vector(mo->getDestinationRegister(0));
+}
+
 // (2026-11-14) vreg lifetime limit study tracer
 void RobTimer::vlifeTrace(RobEntry *entry)
 {
@@ -4031,6 +4139,11 @@ bool RobTimer::vregTryAllocAtIssue(uint64_t idx)
       return true;
    if (first->vreg_alloc_done)
       return true;
+   if (m_vec_reuse && vreuseTry(first)) {
+      first->vreg_alloc_done = true;
+      if (first->uop->getSequenceNumber() == m_oldest_unalloc_seq) m_oldest_unalloc_seq = UINT64_MAX;
+      return true;
+   }
    UInt64 cnt = m_reg_manager->getAllocVectorRegister();
    UInt64 mx  = m_reg_manager->getMaxVectorRegister();
    bool oldest = (first->uop->getSequenceNumber() == m_oldest_unalloc_seq);

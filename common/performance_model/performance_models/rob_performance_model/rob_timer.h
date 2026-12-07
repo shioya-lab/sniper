@@ -21,6 +21,7 @@
 #include <set>
 #include <map>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -775,6 +776,23 @@ private:
   UInt64 m_vreg_issue_block = 0;           // レジスタ不足で issue を見送った回数
   UInt64 m_vreg_issue_reserve_used = 0;    // 予約枠で確保した回数
   bool vregTryAllocAtIssue(uint64_t idx);
+  // (2026-11-14) 1本化(single-use reuse): issue 時、ソース値 V が「読み手がちょうど自分 1 つ」かつ
+  //   「V の上書き命令 K が rename 済み(以後新たな読み手は来ない)」なら、自分の結果を V の物理レジスタに書き、
+  //   新規確保しない(commit でも解放しない)。要素単位の命令に限る。vec_alloc_at_issue 前提。
+  //   精密例外/投機回復は考慮しない(trace 駆動で誤パス無し)。
+  bool m_vec_reuse = false;
+  UInt64 m_vreg_reuse = 0;                 // 1本化した命令数
+  UInt64 m_vreg_reuse_inplace = 0;         // うち in-place(K==自分)
+  struct VVal { uint32_t readers; bool killed; bool reused; UInt64 killer; };
+  struct VGrp { std::vector<UInt64> src; std::vector<int> dst; std::vector<UInt64> killed; bool elig; };
+  std::unordered_map<UInt64, VVal> m_vval;  // 値 ID(=書き込み命令の first seq / 初期値は 1<<62|k) -> 情報
+  std::unordered_map<UInt64, VGrp> m_vgrp;  // in-flight vec 命令(first seq) -> ソース値・宛先
+  UInt64 m_vcur[32];                        // アーキ vreg -> 現在の値 ID
+  UInt64 m_vdisp_grp = UINT64_MAX, m_vcommit_grp = UINT64_MAX;
+  std::unordered_set<UInt64> m_reuse_grp;   // 1本化した命令(first seq)
+  void vreuseDispatch(RobEntry *entry);
+  bool vreuseTry(RobEntry *first);
+  bool vreuseCommit(RobEntry *entry);       // true = このエントリのレジスタ解放をスキップ
   const UInt64 m_trigger_hash_probe_size;        // シャドウ直接マップ表サイズ(衝突計測用, config 可変)
   std::vector<UInt64> m_trigger_hash_shadow;     // index=hash(pc)%N -> 最後に見た PC(0=空)
   UInt64 m_trigger_table_adds = 0;               // 新規エントリ push 総数
