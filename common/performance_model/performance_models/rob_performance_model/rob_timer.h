@@ -91,6 +91,9 @@ private:
          bool lost_ooo_counted;  // (2026-07-11) lost-OoO(ready だが in-order 制約で潰された)を命令単位で1回だけ数えるためのフラグ
          bool war_renamed;       // (2026-11-01 #96 案b) WAR 回避のため、ordered set だが新しい物理レジスタを確保した (全 uop に継承)
          int8_t vinf_cls;        // (2026-10-31 #96) 先頭 uop のみ: k*3+s (k=ld/st/ar, s=reo/ord/nod)。-1 = 対象外 (スカラ・vset・後続 uop)
+         // (2026-11-11 Q13 案2) ベクトルロードのスラック計測 (タイミング非影響)
+         bool vld_ovt;                  // このベクトルロード (の命令) が先頭 uop の発行時に古い命令を追い越したか
+         SubsecondTime vld_ready[2];    // consumer 側: 依存するベクトルロードのデータが届く時刻の最大 [0=追い越していない, 1=追い越した]
          bool tainted;           // (2026-07-12) default_inorder 用: この命令が「ミス本人 or ミスの子孫」か。dispatch で決定、in-flight tainted count に加算。
    };
 
@@ -519,6 +522,11 @@ private:
    //   ロードの追い越しが性能にどれだけ寄与しているかを、他の資源を変えずに測るためのスイッチ。
    bool m_cfg_vload_no_overtake_vec = false;
    UInt64 m_vload_no_overtake_blocked = 0;   // このスイッチで発行を止めたサイクル×uop 数
+   // (2026-11-11 Q13 案2) ベクトルロードのデータが届いてから consumer が発行されるまでのサイクル (スラック)。
+   //   [0=追い越していないロード, 1=追い越したロード]。区間は hovtBin (0-1, 2-3, 4-7, ..., 128 以上)。
+   //   crit: そのロードが consumer の最後に届いたレジスタオペランドだった (クリティカル) 回数、edges: 計測した consumer uop の数
+   UInt64 m_slk_hist[2][HOVT_DIST_BINS] = {{0}}, m_slk_crit[2] = {0}, m_slk_edges[2] = {0}, m_slk_sum[2] = {0};
+   UInt64 m_vld_ovt_issued[2] = {0};   // 発行したベクトルロードの uop 数 [追い越していない, 追い越した]
    // (2026-11-01 #96) ordered set の追い越しの安全性。
    //   m_cfg_ordered_strict: 0=従来 (より古い ordered set の未発行だけで止める), 1=より古い未発行のベクトル uop があれば
    //   ordered set とベクトルストアを発行しない, 2=1 に加えてより古い未発行のスカラ uop でも止める。

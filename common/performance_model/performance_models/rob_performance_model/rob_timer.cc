@@ -481,6 +481,15 @@ RobTimer::RobTimer(
       registerStatsMetric("rob_timer", core->getId(), "hovt_scalar_any", &m_hovt_s_any);
       m_cfg_vload_no_overtake_vec = Sim()->getCfg()->getBoolDefault("perf_model/core/rob_timer/vload_no_overtake_vec", false);
       registerStatsMetric("rob_timer", core->getId(), "vload_no_overtake_blocked", &m_vload_no_overtake_blocked);
+      for (int t = 0; t < 2; ++t) {   // (2026-11-11 Q13 案2)
+         const char *tn = t ? "ovt" : "nov";
+         for (int b = 0; b < HOVT_DIST_BINS; ++b)
+            registerStatsMetric("rob_timer", core->getId(), String("vld_slack_") + tn + "_" + itostr(b), &m_slk_hist[t][b]);
+         registerStatsMetric("rob_timer", core->getId(), String("vld_slack_crit_") + tn, &m_slk_crit[t]);
+         registerStatsMetric("rob_timer", core->getId(), String("vld_slack_edges_") + tn, &m_slk_edges[t]);
+         registerStatsMetric("rob_timer", core->getId(), String("vld_slack_sum_") + tn, &m_slk_sum[t]);
+         registerStatsMetric("rob_timer", core->getId(), String("vld_issued_") + tn, &m_vld_ovt_issued[t]);
+      }
       m_cfg_ordered_strict = Sim()->getCfg()->hasKey("perf_model/core/rob_timer/ordered_strict")
                              ? (int)Sim()->getCfg()->getInt("perf_model/core/rob_timer/ordered_strict") : 0;
       const char *on[2] = {"vd", "st"};
@@ -884,6 +893,8 @@ void RobTimer::RobEntry::init(DynamicMicroOp *_uop, UInt64 sequenceNumber)
    lost_ooo_counted = false;
    tainted = false;
    vinf_cls = -1;
+   vld_ovt = false;
+   vld_ready[0] = vld_ready[1] = SubsecondTime::Zero();
    war_renamed = false;
 }
 
@@ -1079,6 +1090,10 @@ boost::tuple<uint64_t,SubsecondTime> RobTimer::simulate(const std::vector<Dynami
             // If producer is already done (but hasn't reached writeback stage), remove it from our dependency list
             deps_to_remove[num_dtr++] = _dep;
             entry->readyMax = std::max(entry->readyMax, prodEntry->done);
+            if (prodEntry->uop->getMicroOp()->isVecLoad() && !is_mem_dep) {   // (2026-11-11 Q13 案2) dispatch 前に発行済みのロード
+               SubsecondTime &r = entry->vld_ready[prodEntry->vld_ovt ? 1 : 0];
+               r = std::max(r, prodEntry->done);
+            }
             if (is_mem_dep) {
                if (prodEntry->done > entry->memReadyMax) {
                   entry->memReadyMax = prodEntry->done;
@@ -2426,6 +2441,10 @@ void RobTimer::issueInstruction(uint64_t idx, SubsecondTime &next_event)
          contribReady = cycle_depend.getElapsedTime();
          depEntry->readyMax = std::max(depEntry->readyMax, contribReady);
       }
+      if (uop.getMicroOp()->isVecLoad() && contribReady != SubsecondTime::Zero()) {   // (2026-11-11 Q13 案2)
+         SubsecondTime &r = depEntry->vld_ready[entry->vld_ovt ? 1 : 0];
+         r = std::max(r, contribReady);
+      }
       if (is_mem_dep_resolution) {
          if (contribReady > depEntry->memReadyMax) {
             depEntry->memReadyMax = contribReady;
@@ -2751,6 +2770,29 @@ SubsecondTime RobTimer::doIssue()
          //    KANATA_PRINTF ("L\t%ld\t%d\t%s\n", entry->global_sequence_id, 2, "Issue Port, full");
          // }
          canIssue = false;          // blocked by structural hazard
+      }
+
+      // (2026-11-11 Q13 案2) 追い越したベクトルロードの印と、consumer のスラック (タイミング非影響)
+      if (canIssue) {
+         if (uop->getMicroOp()->isVecLoad()) {
+            if (uop->isFirst()) entry->vld_ovt = hv_head_wait || hs_head_wait;
+            else if (i > 0) {
+               RobEntry *prev = &rob.at(i - 1);
+               if (prev->uop->getSequenceNumber() + 1 == uop->getSequenceNumber()
+                   && prev->uop->getMicroOp()->getInstruction() == uop->getMicroOp()->getInstruction())
+                  entry->vld_ovt = prev->vld_ovt;
+            }
+            ++m_vld_ovt_issued[entry->vld_ovt ? 1 : 0];
+         }
+         const SubsecondTime t_now = now;
+         for (int t = 0; t < 2; ++t) {
+            if (entry->vld_ready[t] == SubsecondTime::Zero()) continue;
+            const UInt64 slk = t_now > entry->vld_ready[t] ? SubsecondTime::divideRounded(t_now - entry->vld_ready[t], now.getPeriod()) : 0;
+            ++m_slk_hist[t][hovtBin(slk)];
+            ++m_slk_edges[t];
+            m_slk_sum[t] += slk;
+            if (entry->vld_ready[t] >= entry->regReadyMax) ++m_slk_crit[t];
+         }
       }
 
       // (2026-11-11 Q13) 先頭 uop で判定する追い越し (タイミング非影響)
